@@ -132,9 +132,10 @@ class PyriteReservation(Reservation):
         self._lock = threading.Condition()
         self._serial: list[str] = []  # USB-Serial-JTAG text of the current boot
         self._history: list[str] = []  # the boots before it
-        self._stamps: list[float] = []  # wall time each line of _history + _serial arrived (the rig's capture stamps its lines)
+        self._stamps: list[float] = []  # time of each line of _history + _serial (the rig's capture stamps its lines)
         self._peer: list[str] = []  # stderr: [phone] / [strip] lines of the current boot
         self._t0 = 0.0
+        self._epoch = 0.0
         self._vt = 0.0  # virtual seconds of the newest serial line
         self._ubuf = b""  # USJ bytes of an unfinished line
         self._ports: dict[int, int] = {}
@@ -253,6 +254,7 @@ class PyriteReservation(Reservation):
             self._serial, self._peer = [], []
             self._vt, self._ubuf = 0.0, b""
         self._t0 = time.monotonic()
+        self._epoch = time.time()  # serial stamps are epoch + sim seconds
         self._proc = subprocess.Popen(
             [sim, "run", "--scenario", scenario, "--real-time", "--dump-mem", f"{state}@0x30000000+{_FLASH_SIZE:#x}"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True,
@@ -276,7 +278,7 @@ class PyriteReservation(Reservation):
                 for raw in done:
                     with self._lock:
                         sink.append(raw.decode("utf-8", "replace").rstrip("\r"))
-                        self._stamps.append(time.time())
+                        self._stamps.append(self._epoch + self._vt)  # the DUT's clock: stdout arrives in bursts
                         self._lock.notify_all()
                 continue
             with self._lock:
