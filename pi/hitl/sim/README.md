@@ -1,0 +1,77 @@
+# HITL on a simulated ESP32-C6 (pyrite)
+
+`HITL_BACKEND=pyrite` swaps the Raspberry Pi rig for [pyrite](https://github.com/simantic-dev/pyrite)'s `sim` running one
+ESP32-C6. The on-hardware tests are not edited: `hitl_client.Reservation` becomes `harness/pyrite_backend.PyriteReservation`
+(a four-line hook at the bottom of `hitl_client.py`) and answers the same calls.
+
+| Rig call | Served by |
+| --- | --- |
+| `acquire()` | temp dir + free localhost ports; the sim starts at the first flash (or at once if `HITL_PYRITE_IMAGE` is set) |
+| `scp_to` | copy into the temp dir (`/tmp/x` on the rig is `<temp dir>/x` here) |
+| `hitl-flash <bundle> [--monitor ...]` | `esptool merge_bin` of the bundle's `flash.json` into a 4 MB image, then a **sim restart** with it (`--erase-fs`: a fresh flash; without it the images are written over the flash the sim left, like an esptool update) |
+| `hitl-monitor [--reset] --seconds N` | `--reset` restarts the sim **from the flash the previous run left** (the sim dumps it at SIGTERM), so stored Wi-Fi credentials, the device cert and the filesystem survive like a chip reset; returns the USB-Serial-JTAG text of N sim seconds |
+| `python3 <shipped script>` (`hitl_improv.py provision`, `hitl_ble_player.py exchange`, `ble_name_watch.py`, `ble_identify.py`) | run locally; their `bleak` is `shims/python/bleak`, a bleak-compatible subset over sim-fixtures' host-driven BLE central (`peers/ble/host_central.py`). Improv with any credentials works, so the wrong-password and fresh-join gates run |
+| `python3 -c <probe>` to the DUT's LAN address (`stable_identity`) | run locally with `shims/python/sitecustomize.py` mapping `<dut ip>:443/80/81` to the gateway forwards and `:5353/udp` to the gateway's mDNS responder (`mdns:`) |
+| `printf ... > /dev/ttyACM0`, `timeout N cat /dev/ttyACM0` (wired `PROV`, console commands) | the scenario's `uart` bridge on `splanc.usj` (RX), and the USB-Serial-JTAG capture (TX) |
+| `forward(ip, port)` | the in-engine WPA2 AP's gateway forwards device 443/80/81 to localhost |
+| `wifi()` | the AP's `splanclab` / `splanc-pass-123` |
+| `hitl-capture --json` | WS2812 decoder peer (`peers/led/ws2812.py`) on GPIO20 (a second one listens on GPIO14); first frame decoded after the call, as `{pixels:[{r,g,b}]}` |
+| `mkdir`, `ap_lock`, `assert_reachable`, serial capture | trivial (one DUT, own AP) |
+| anything else | `NotImplementedError` naming the missing capability |
+
+## Setup
+
+1. A pyrite `sim` with the C6 Wi-Fi/BLE join, the AP, and the USB-Serial-JTAG work. At the time of writing these are on open pyrite PRs
+   (#5997, #6026, #6049 BLE + Improv + Wi-Fi join; #6074 AP; #6084 channels; #6006 USJ; #6097 host-driven BLE central + mDNS gateway); build a local merge and point `PYRITE_SIM` at it.
+2. sim-fixtures checkout (ROM + peers): `PYRITE_SF=<path>` (needs `peers/ble/host_central.py` + `host_central_client.py` (sim-fixtures PR #1923),
+   `peers/led/ws2812.py`, `third-party/esp-rom/esp32c6_rom.elf`; `PYRITE_WS2812` overrides the decoder path).
+3. esptool (`HITL_PYRITE_ESPTOOL`, default `~/.espressif/python_env/idf6.1_py3.15_env/bin/python -m esptool`).
+4. Python deps: `pip install protobuf grpcio-tools websockets fastapi pydantic numpy scipy`, generate `ledmapper_pb2`
+   (`python -m grpc_tools.protoc -Ishared/protocol/proto --python_out=<gen> shared/protocol/proto/ledmapper.proto`),
+   and clone `Studio-Fug/rules_requirements` (JUnit writer).
+5. Firmware: `pi/hitl/sim/fetch_bundle.sh <pr-number|main>` (uses `gh run download` / the release asset; never commit the tar).
+
+## Run one test (without bazel)
+
+```sh
+R=$PWD
+export HITL_BACKEND=pyrite PYRITE_SIM=... PYRITE_SF=...
+export PYTHONPATH=$R/pi/hitl/harness:$R/pi/server:$GEN:$RULES_REQUIREMENTS/python:$R/pi/hitl/sim/shims:$R/shared/protocol/python:$R/firmware/pattern/python:$R/pi/reconstruction
+# the sim is slower than real time on a loaded host; loosen the harness's own knobs
+export HITL_PYRITE_TIME_SCALE=10 HITL_WS_OPEN_TIMEOUT=240 HITL_WS_RPC_TIMEOUT=240 HITL_WS_CONNECT_SETTLE=900
+cd pi/hitl/harness
+python hitl_improv_e2e.py --sku esp32c6 --bundle $BUNDLE.tar     # improv_e2e
+python hitl_e2e.py --sku esp32c6 --bundle $BUNDLE.tar            # e2e_netstack
+python hitl_tls_churn.py --skip-nvs-reboot --bundle $BUNDLE.tar  # tls_churn_netstack
+python hitl_led_capture.py --ws-scheme wss --bundle $BUNDLE.tar  # led_capture_netstack
+```
+
+`shims/python/runfiles` stands in for rules_python's runfiles (so `--bundle` is always explicit).
+
+## Differences from the rig, on purpose
+
+* **hitl-flash restarts the sim** with the merged image instead of running esptool over RFC 2217: `--uart-tcp usj:<port>,rfc2217`
+  (pyrite #6006) is single-machine only, and this scenario needs media (BLE, Wi-Fi AP). Every flash or `--reset` is a cold boot with
+  an erased filesystem.
+* **Time dilation**: the sim is 3-10x slower than silicon on a loaded host, so `HITL_PYRITE_TIME_SCALE=N` stretches the wall timeouts the tests
+  pass to `urlopen`, `socket.create_connection`, `websockets.connect` (open + ping) and, inside the rig-side scripts, `asyncio.wait_for`/`wait`.
+  A `sleep(s)` of a second or more in a test waits s seconds of the **sim's** clock (the newest serial timestamp), so "wait for the
+  debounced flash save" means device seconds. Budgets that are measured in wall seconds (`--join-budget`, `--wrong-budget`) still need
+  widening on the command line (the firmware's own serial clock is what the gates grade where they can).
+* Serial "seconds" are sim seconds: `hitl-monitor --seconds N` returns when the sim has run N seconds (bounded by 8N wall) and the BLE marker is up.
+* The Improv central is no longer scripted at boot: provisioning happens when the test asks, like on the rig.
+* The BLE address a scan reports has its top two bits forced set (the firmware's static random address); the sim's air PDU carries the public
+  one (pyrite#6110). The shim connects with what the air carried.
+
+## Status
+
+See `RESULTS.md`.
+
+## Not served (raises NotImplementedError, or fails with the reason)
+
+* AP station stats (`wifi_stations`), analyzer channel maps and the second analyzer channel (`--two-channel`), a second DUT in one reservation.
+* Rig shell commands other than the ones above (iperf, tc, mount, `lan_relay.py`, the mesh RF controller).
+* Scan-response data (the device name in a BLE scan; pyrite#6111), BLE pairing, multicast mDNS groups (the gateway answers queries; it does not
+  show the device's goodbyes or announcements), an mDNS A record other than 127.0.0.1.
+
+See `RESULTS.md` for what passes.
