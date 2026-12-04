@@ -65,6 +65,7 @@ def _dilate_timeouts() -> None:
 
     create_connection.dilated = True
     urllib.request.urlopen, socket.create_connection = urlopen, create_connection
+    _dilate_sleeps()
     try:
         import websockets
 
@@ -79,6 +80,42 @@ def _dilate_timeouts() -> None:
         websockets.connect = connect
     except ImportError:
         pass
+
+
+_CURRENT: "PyriteReservation | None" = None
+
+
+def _dilate_sleeps() -> None:
+    """A test's `sleep(s)` of a second or more waits for the DUT (a debounced flash save, a fallback, a lease): sleep s seconds of the
+    sim's own clock (the newest serial timestamp), not wall seconds, which the sim spends at well under real time."""
+    import asyncio
+
+    orig_sleep, orig_async = time.sleep, asyncio.sleep
+
+    def sim_wait(delay):
+        res = _CURRENT
+        if not res or not res._proc or delay < 1:
+            return None
+        return res, res._vt + delay, time.monotonic() + delay * _PATIENCE
+
+    def sleep(delay):
+        w = sim_wait(delay)
+        if not w:
+            return orig_sleep(delay)
+        res, until, end = w
+        while res._vt < until and time.monotonic() < end and res._proc and res._proc.poll() is None:
+            orig_sleep(0.25)
+
+    async def asleep(delay, result=None):
+        w = sim_wait(delay)
+        if not w:
+            return await orig_async(delay, result)
+        res, until, end = w
+        while res._vt < until and time.monotonic() < end and res._proc and res._proc.poll() is None:
+            await orig_async(0.25)
+        return result
+
+    time.sleep, asyncio.sleep = sleep, asleep
 
 
 class PyriteReservation(Reservation):
@@ -100,7 +137,9 @@ class PyriteReservation(Reservation):
 
     # --- lifecycle -----------------------------------------------------
     def acquire(self) -> None:
+        global _CURRENT
         _dilate_timeouts()
+        _CURRENT = self
         self._dir = tempfile.mkdtemp(prefix="hitl-pyrite-")
         self.id, self.host, self._unit = "pyrite", "127.0.0.1", "pyrite-c6"
         self.server = self._serve_status()
