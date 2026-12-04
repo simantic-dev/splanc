@@ -16,6 +16,18 @@ if _scale != 1:  # the sim is _scale x slower than silicon; the scripts' asyncio
 
     asyncio.wait_for, asyncio.wait = _wf, _w
 
+    import socket as _socket
+
+    _create, _settimeout = _socket.create_connection, _socket.socket.settimeout
+
+    def _cc(address, timeout=_socket._GLOBAL_DEFAULT_TIMEOUT, *a, **kw):  # the connect + TLS handshake limits are silicon numbers too
+        return _create(address, timeout * _scale if isinstance(timeout, (int, float)) else timeout, *a, **kw)
+
+    def _st(self, value):
+        return _settimeout(self, value * _scale if isinstance(value, (int, float)) and value > 0 else value)
+
+    _socket.create_connection, _socket.socket.settimeout = _cc, _st
+
 _spec = os.environ.get("HITL_PYRITE_NETMAP")
 if _spec:
     _map = {tuple(k.split(":")): int(v) for k, v in (e.split("=") for e in _spec.split(","))}

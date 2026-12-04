@@ -8,7 +8,7 @@ ESP32-C6. The on-hardware tests are not edited: `hitl_client.Reservation` become
 | --- | --- |
 | `acquire()` | temp dir + free localhost ports; the sim starts at the first flash (or at once if `HITL_PYRITE_IMAGE` is set) |
 | `scp_to` | copy into the temp dir (`/tmp/x` on the rig is `<temp dir>/x` here) |
-| `hitl-flash <bundle> [--monitor ...]` | `esptool merge_bin` of the bundle's `flash.json` into a 4 MB image, then a **sim restart** with it (erased filesystem) |
+| `hitl-flash <bundle> [--monitor ...]` | `esptool merge_bin` of the bundle's `flash.json` into a 4 MB image, then a **sim restart** with it (`--erase-fs`: a fresh flash; without it the images are written over the flash the sim left, like an esptool update) |
 | `hitl-monitor [--reset] --seconds N` | `--reset` restarts the sim **from the flash the previous run left** (the sim dumps it at SIGTERM), so stored Wi-Fi credentials, the device cert and the filesystem survive like a chip reset; returns the USB-Serial-JTAG text of N sim seconds |
 | `python3 <shipped script>` (`hitl_improv.py provision`, `hitl_ble_player.py exchange`, `ble_name_watch.py`, `ble_identify.py`) | run locally; their `bleak` is `shims/python/bleak`, a bleak-compatible subset over sim-fixtures' host-driven BLE central (`peers/ble/host_central.py`). Improv with any credentials works, so the wrong-password and fresh-join gates run |
 | `python3 -c <probe>` to the DUT's LAN address (`stable_identity`) | run locally with `shims/python/sitecustomize.py` mapping `<dut ip>:443/80/81` to the gateway forwards and `:5353/udp` to the gateway's mDNS responder (`mdns:`) |

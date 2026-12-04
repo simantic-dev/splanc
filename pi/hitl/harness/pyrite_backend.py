@@ -142,6 +142,7 @@ class PyriteReservation(Reservation):
         self._ports: dict[int, int] = {}
         self._ble_port = self._mdns_port = self._usj_port = 0
         self._image: str | None = None
+        self._regions: list[tuple[int, bytes]] = []
 
     # --- lifecycle -----------------------------------------------------
     def acquire(self) -> None:
@@ -379,7 +380,20 @@ class PyriteReservation(Reservation):
         bundle = os.path.join(self._dir, os.path.basename(args[0]))
         secs = float(args[args.index("--monitor-seconds") + 1]) if "--monitor-seconds" in args else 0.0
         self._image = self._merge(bundle)
-        self._start()  # every start is an erased-fs cold boot (the sim's flash is the file), as --erase-fs asks
+        state = os.path.join(self._dir, "flash.state")
+        if "--erase-fs" not in args and self._proc:
+            self._stop()  # the sim dumps its flash: write the bundle's images over it, like an esptool update without an erase
+            if os.path.exists(state) and os.path.getsize(state) == _FLASH_SIZE:
+                buf = bytearray(open(state, "rb").read())
+                for off, data in self._regions:
+                    buf[off:off + len(data)] = data
+                with open(state, "wb") as f:
+                    f.write(buf)
+                self._start(keep_flash=True)
+            else:
+                self._start()
+        else:
+            self._start()  # --erase-fs: an erased filesystem cold boot (the sim's flash is the file)
         if "--monitor" not in args:
             return "flashed (sim restarted with the new image)\n"
         self._watch(secs)
@@ -418,8 +432,11 @@ class PyriteReservation(Reservation):
             or os.path.expanduser("~/.espressif/python_env/idf6.1_py3.15_env/bin/python") + " -m esptool"
         )
         cmd = esptool + ["--chip", "esp32c6", "merge_bin", "--pad-to-size", "4MB", "-o", out]
+        self._regions = []  # (offset, bytes) of each image, for an update that keeps the rest of the flash
         for im in spec["images"]:
             cmd += [im["offset"], os.path.join(d, im["file"])]
+            with open(os.path.join(d, im["file"]), "rb") as f:
+                self._regions.append((int(im["offset"], 0), f.read()))
         subprocess.run(cmd, check=True, capture_output=True)
         return out
 
