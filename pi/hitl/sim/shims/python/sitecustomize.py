@@ -41,3 +41,24 @@ if _spec:
     _patch("connect", 0)
     _patch("connect_ex", 0)
     _patch("sendto", -1)
+
+    _sent_to = {}  # socket -> the LAN address a datagram was really addressed to, for the replies' source address
+
+    _sendto = socket.socket.sendto
+
+    def _sendto_remember(self, data, *a):
+        if self.family == socket.AF_INET and self.type == socket.SOCK_DGRAM and isinstance(a[-1], tuple) and a[-1][1] == 5353:
+            _sent_to[id(self)] = a[-1]
+        return _sendto(self, data, *a)
+
+    socket.socket.sendto = _sendto_remember
+
+    _recvfrom = socket.socket.recvfrom
+
+    def _recvfrom_lan(self, *a):
+        data, addr = _recvfrom(self, *a)
+        if addr and addr[0] == "127.0.0.1" and ("udp", "5353") in _map and addr[1] == _map[("udp", "5353")] and id(self) in _sent_to:
+            addr = _sent_to[id(self)]  # the gateway answers from loopback; on the LAN it is the device
+        return data, addr
+
+    socket.socket.recvfrom = _recvfrom_lan
