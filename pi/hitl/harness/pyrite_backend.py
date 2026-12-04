@@ -5,7 +5,8 @@ res.forward / res.wifi, and this class answers those calls from the simulator in
 See pi/hitl/sim/README.md for what is served and what raises NotImplementedError.
 
 Env: PYRITE_SIM (sim binary), PYRITE_SF (sim-fixtures checkout: ROM + peers), PYRITE_WS2812 (override the decoder peer path), HITL_PYRITE_ESPTOOL (esptool command),
-HITL_PYRITE_IMAGE (boot this merged flash image at acquire, for --skip-flash runs).
+HITL_PYRITE_IMAGE (boot this merged flash image at acquire, for --skip-flash runs), HITL_PYRITE_LOGDIR (dump the last boot's full serial there).
+Rig-side `python3 <script>` commands run locally against the bleak shim (sim/shims/python/bleak) over the sim's host-driven BLE central.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -37,7 +39,7 @@ _MAX_WALL_S = float(os.environ.get("HITL_PYRITE_MAX_WALL", "3600"))
 # monitor returns once its marker shows, or after this many times the requested window.
 _PATIENCE = 8.0
 
-_USJ_LINE = re.compile(r"^\[[\d.]+s\] \(usj\) ?(.*)$")
+_USJ_HEX = re.compile(r"^\[([\d.]+)s\] \(usj\) ((?:[0-9A-Fa-f]{2} ?)+)$")  # hex, not --ascii: that turns every non-ASCII byte into "."
 _FRAME = re.compile(r"^\[(strip1?)\] WS2812 frame (\d+): (\d+) px grb=(.*?) bad=(\d+)")
 
 
@@ -70,6 +72,8 @@ def _dilate_timeouts() -> None:
 
         def connect(*a, **kw):  # the tests' own open_timeout (8-25 s) is a silicon number
             kw["open_timeout"] = stretch(kw.get("open_timeout", 10))
+            for k in ("ping_interval", "ping_timeout"):  # the keepalive is wall time too (library default 20 s)
+                kw[k] = stretch(kw.get(k, 20))
             return orig_ws(*a, **kw)
 
         websockets.connect = connect
@@ -88,7 +92,10 @@ class PyriteReservation(Reservation):
         self._serial: list[str] = []  # USB-Serial-JTAG text of the current boot
         self._peer: list[str] = []  # stderr: [phone] / [strip] lines of the current boot
         self._t0 = 0.0
+        self._vt = 0.0  # virtual seconds of the newest serial line
+        self._ubuf = b""  # USJ bytes of an unfinished line
         self._ports: dict[int, int] = {}
+        self._ble_port = self._mdns_port = self._usj_port = 0
         self._image: str | None = None
 
     # --- lifecycle -----------------------------------------------------
@@ -98,6 +105,8 @@ class PyriteReservation(Reservation):
         self.id, self.host, self._unit = "pyrite", "127.0.0.1", "pyrite-c6"
         self.server = self._serve_status()
         self._ports = {p: _free_local_port() for p in (443, 80, 81)}
+        self._ble_port, self._mdns_port, self._usj_port = _free_local_port(), _free_local_port(), _free_local_port()
+        os.makedirs(os.path.join(self._dir, "lock"))
         atexit.register(self._stop)
         print(f"reserved: pyrite sim in {self._dir}", flush=True)
         if os.environ.get("HITL_PYRITE_IMAGE"):
@@ -148,6 +157,9 @@ class PyriteReservation(Reservation):
         if getattr(self, "_http", None):
             self._http.shutdown()
         text = "".join(f"{ln}\n" for ln in self._serial)
+        if os.environ.get("HITL_PYRITE_LOGDIR"):  # the whole last boot's serial + peer log, for evidence
+            with open(os.path.join(os.environ["HITL_PYRITE_LOGDIR"], f"{os.getpid()}.serial.log"), "w") as f:
+                f.write(text + "\n----- peers (sim stderr) -----\n" + "".join(f"{ln}\n" for ln in self._peer))
         if text:
             self.serial_logs["usj"] = text
             hitl_client._SERIAL_LOGS.append(["pyrite-c6 usj (sim)", text, False])
@@ -167,27 +179,36 @@ class PyriteReservation(Reservation):
             f.write(body)
         return path
 
-    def _start(self) -> None:
+    def _start(self, keep_flash: bool = False) -> None:
+        """Boot the sim. `keep_flash`: boot the flash as the previous run left it (the sim dumps it at SIGTERM), as a chip reset does."""
         self._stop()
+        state = os.path.join(self._dir, "flash.state")
+        boot = self._image
+        if keep_flash and os.path.exists(state) and os.path.getsize(state) == _FLASH_SIZE:
+            boot = os.path.join(self._dir, "flash.boot")
+            shutil.copy(state, boot)
+        elif os.path.exists(state):
+            os.remove(state)
         sf = os.environ.get("PYRITE_SF") or ""
-        central = os.path.join(sf, "peers/ble/improv_central.py")
+        central = os.path.join(sf, "peers/ble/host_central.py")
         ws2812 = os.environ.get("PYRITE_WS2812") or os.path.join(sf, "peers/led/ws2812.py")
         rom = os.path.join(sf, "third-party/esp-rom/esp32c6_rom.elf")
         for p in (central, ws2812, rom):
             if not os.path.isfile(p):
                 raise ReserveError(f"PYRITE_SF={sf!r} is not a sim-fixtures checkout with {p}")
-        phone = self._render("phone.py", ssid=SSID, psk=PSK, central=central)
+        phone = self._render("phone.py", port=self._ble_port, central=central)
         board = self._render("dev.board", phone=phone, ws2812=ws2812)
         scenario = self._render(
-            "scenario.yaml", flash=self._image, rom=rom, board=board, ssid=SSID, psk=PSK,
-            p443=self._ports[443], p80=self._ports[80], p81=self._ports[81], timeout=int(_MAX_WALL_S * 2),
+            "scenario.yaml", flash=boot, rom=rom, board=board, ssid=SSID, psk=PSK,
+            p443=self._ports[443], p80=self._ports[80], p81=self._ports[81], mdns=self._mdns_port, usj=self._usj_port, timeout=int(_MAX_WALL_S * 2),
         )
         sim = os.environ.get("PYRITE_SIM", "sim")
         with self._lock:
             self._serial, self._peer = [], []
+            self._vt, self._ubuf = 0.0, b""
         self._t0 = time.monotonic()
         self._proc = subprocess.Popen(
-            [sim, "run", "--scenario", scenario, "--real-time", "--ascii", "splanc.usj"],
+            [sim, "run", "--scenario", scenario, "--real-time", "--dump-mem", f"{state}@0x30000000+{_FLASH_SIZE:#x}"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True,
         )
         for stream, sink in ((self._proc.stdout, self._serial), (self._proc.stderr, self._peer)):
@@ -200,10 +221,17 @@ class PyriteReservation(Reservation):
         for line in stream:
             line = line.rstrip("\n")
             if sink is self._serial:
-                m = _USJ_LINE.match(line)
+                m = _USJ_HEX.match(line)
                 if not m:
                     continue  # uart0 hex dump etc.
-                line = m.group(1)
+                self._vt = float(m.group(1))
+                self._ubuf += bytes.fromhex(m.group(2).replace(" ", ""))
+                *done, self._ubuf = self._ubuf.split(b"\n")
+                for raw in done:
+                    with self._lock:
+                        sink.append(raw.decode("utf-8", "replace").rstrip("\r"))
+                        self._lock.notify_all()
+                continue
             with self._lock:
                 sink.append(line)
                 self._lock.notify_all()
@@ -213,7 +241,7 @@ class PyriteReservation(Reservation):
         if p and p.poll() is None:
             try:
                 os.killpg(p.pid, 15)
-                p.wait(timeout=5)
+                p.wait(timeout=30)  # the sim dumps the flash (hitl-monitor --reset boots from it) before it exits
             except Exception:  # noqa: BLE001
                 os.killpg(p.pid, 9)
 
@@ -245,6 +273,8 @@ class PyriteReservation(Reservation):
             argv.pop(0)  # leading VAR=value (PYTHONPATH=/tmp ...)
         if not argv:
             raise NotImplementedError("empty command")
+        if "/dev/ttyACM0" in str(remote_cmd):
+            return self._tty(str(remote_cmd))
         tool = os.path.basename(argv[0])
         if tool == "hitl-flash":
             out = self._hitl_flash(argv[1:])
@@ -252,12 +282,16 @@ class PyriteReservation(Reservation):
             out = self._hitl_monitor(argv[1:])
         elif tool == "hitl-capture":
             out = self._hitl_capture(argv[1:])
-        elif tool == "python3" and argv[1:2] and os.path.basename(argv[1]) == "hitl_improv.py":
-            return self._improv(argv[2:])
+        elif tool == "python3":
+            return self._python(argv[1:], timeout)
+        elif tool == "mkdir":
+            for d in (a for a in argv[1:] if not a.startswith("-")):
+                os.makedirs(self._local(d), exist_ok=True)
+            out = ""
         else:
             raise NotImplementedError(
                 f"pyrite backend cannot run {' '.join(argv)[:80]!r} on the rig: only hitl-flash, hitl-monitor, "
-                "hitl-capture and the Improv provisioner are served by the simulator"
+                "hitl-capture, mkdir and `python3 <shipped script>` are served by the simulator"
             )
         return subprocess.CompletedProcess(argv, 0, out, "")
 
@@ -293,7 +327,7 @@ class PyriteReservation(Reservation):
         self._start()  # every start is an erased-fs cold boot (the sim's flash is the file), as --erase-fs asks
         if "--monitor" not in args:
             return "flashed (sim restarted with the new image)\n"
-        self._wait(self._serial, lambda t: "[ble] advertising" in t, secs * _PATIENCE)
+        self._watch(secs)
         return self._log()
 
     def _hitl_monitor(self, args: list[str]) -> str:
@@ -301,9 +335,17 @@ class PyriteReservation(Reservation):
         if "--reset" in args:
             if not self._image:
                 raise ReserveError("hitl-monitor --reset before any flash: no firmware image")
-            self._start()
-        self._wait(self._serial, lambda t: "[ble] advertising" in t, secs * _PATIENCE)
+            self._start(keep_flash=True)  # a chip reset: stored credentials, the device cert and the filesystem survive
+        self._watch(secs)
         return self._log()
+
+    def _watch(self, secs: float) -> None:
+        """The serial window: `secs` seconds of the sim's own time since boot (a rejoin or lease inside the window must show up
+        in the text the test parses), and the BLE marker; bounded by _PATIENCE wall seconds per window second."""
+        end = time.monotonic() + secs * _PATIENCE
+        self._wait(self._serial, lambda t: "[ble] advertising" in t, secs * _PATIENCE)
+        while self._vt < secs and time.monotonic() < end and self._proc and self._proc.poll() is None:
+            time.sleep(0.5)
 
     def _merge(self, bundle: str) -> str:
         """flash bundle .tar (flash.json + bins) -> one 4 MB image, as the rig's hitl-flash would write it."""
@@ -326,32 +368,85 @@ class PyriteReservation(Reservation):
         subprocess.run(cmd, check=True, capture_output=True)
         return out
 
-    def _improv(self, args: list[str]) -> subprocess.CompletedProcess:
-        """hitl_improv.py provision: the scripted central started with the sim; report what it saw as hitl_improv's JSON."""
-        opt = {a: args[i + 1] for i, a in enumerate(args) if a.startswith("--") and i + 1 < len(args)}
-        if args[:1] != ["provision"]:
-            raise NotImplementedError(f"pyrite backend serves `hitl_improv.py provision` only, not {args[:1]}")
-        if (opt.get("--ssid"), opt.get("--pass", "")) != (SSID, PSK):
-            raise NotImplementedError(
-                "Improv with credentials other than the sim AP's (wifi()): the scripted central is fixed at scenario start"
-            )
+    def _tty(self, cmd: str) -> subprocess.CompletedProcess:
+        """The DUT's USB-CDC console as the rig scripts use it: `printf ... > /dev/ttyACM0` writes the sim's USB-Serial-JTAG RX (the
+        scenario's `uart` bridge), `timeout N cat /dev/ttyACM0` is the serial text that follows (the sim's USJ capture)."""
         if not self._proc:
             raise ReserveError("no sim running: flash first")
-        timeout = float(opt.get("--timeout", 60)) * _PATIENCE
-        done = lambda _t: any("improv: result" in x or "improv: ERROR" in x for x in self._peer)  # noqa: E731
-        self._wait(self._peer, done, timeout)
+        cands = [cmd] + [t for t in shlex.split(cmd) if "printf" in t and "ttyACM0" in t]
+        data = b""
+        for c in cands:
+            end = c.find("> /dev/ttyACM0")
+            start = c.rfind("printf", 0, end)
+            if end > 0 and start >= 0:
+                fmt, *vals = shlex.split(c[start:end])[1:]
+                data = (fmt.encode().decode("unicode_escape") % tuple(vals)).encode()
+                break
+        if not data and "printf" in cmd:
+            raise NotImplementedError(f"cannot parse the tty write in {cmd[:100]!r}")
+        m = re.search(r"timeout\s+([\d.]+)\s+cat\s+/dev/ttyACM0", cmd)
+        window = float(m.group(1)) if m else 0.0
         with self._lock:
-            peer = list(self._peer)
-        join_s = round(time.monotonic() - self._t0, 1)
-        dev = next((m.group(1) for x in peer if (m := re.search(r"improv: found (\S+),", x))), None)
-        err = next((x.split("improv: ", 1)[1] for x in peer if "improv: ERROR" in x), None)
-        res = next((x for x in peer if "improv: result" in x), None)
-        if res:
-            urls = re.findall(r"'([^']*)'", res)
-            out = {"ok": True, "urls": urls, "state": 4, "device": dev, "join_s": join_s}
-        else:
-            out = {"ok": False, "error": err or "timeout waiting for the Improv result", "device": dev, "join_s": join_s}
-        return subprocess.CompletedProcess(args, 0 if out["ok"] else 1, json.dumps(out) + "\n", "")
+            mark = len(self._serial)
+        end_at = time.monotonic() + window * _PATIENCE
+        prov = data.startswith(b"PROV ")
+        lease = re.compile(r"DHCP LEASE ACQUIRED|TCP LISTEN on|PROV re-received|\[wire\] PROV.*(fail|reject)", re.I)
+        sock = socket.create_connection(("127.0.0.1", self._usj_port), timeout=30)  # the bridge hands TX to a connected client: drain it
+        sock.settimeout(0.2)
+        try:
+            sock.sendall(data)
+            quiet_since, lease_vt = time.monotonic(), None
+            seen = mark
+            while time.monotonic() < end_at and self._proc and self._proc.poll() is None:
+                try:
+                    sock.recv(65536)
+                except OSError:
+                    pass
+                with self._lock:
+                    tail = self._serial[mark:]
+                if len(tail) != seen:
+                    seen, quiet_since = len(tail), time.monotonic()
+                if prov and lease.search("\n".join(tail)):
+                    # the rig's capture runs its whole window: the firmware persists fresh credentials ~15 s after the lease
+                    lease_vt = self._vt if lease_vt is None else lease_vt
+                    if self._vt >= lease_vt + 20:
+                        break
+                if not prov and tail and time.monotonic() - quiet_since > 2.0:
+                    break
+        finally:
+            sock.close()
+        with self._lock:
+            out = "".join(f"{ln}\n" for ln in self._serial[mark:])
+        return subprocess.CompletedProcess(["tty"], 0, out, "")
+
+    def _local(self, path: str) -> str:
+        """A rig path (/tmp/x) is the reservation's temp dir here: scp_to put the shipped files there."""
+        return os.path.join(self._dir, os.path.relpath(path, "/tmp")) if path.startswith("/tmp/") else path
+
+    def _python(self, args: list[str], timeout: float | None) -> subprocess.CompletedProcess:
+        """`python3 <script> ...` / `python3 -c <code> ...` as the rig container would run it, but here: the shipped scripts' bleak
+        is the shim over the sim's host-driven BLE central, and connections to the DUT's LAN ports go to the sim gateway."""
+        if not self._proc:
+            raise ReserveError("no sim running: flash first")
+        args = [self._local(a) if a.startswith("/tmp/") else a for a in args]
+        shims = os.path.join(_SIM_DIR, "shims", "python")
+        env = dict(
+            os.environ,
+            PYTHONPATH=os.pathsep.join(p for p in (shims, self._dir, os.environ.get("PYTHONPATH", "")) if p),
+            HITL_PYRITE_RIGSIDE="1",
+            HOST_CENTRAL_PORT=str(self._ble_port),
+            HITL_BLE_ADAPTER_LOCK=os.path.join(self._dir, "lock", "adapter.lock"),
+            HITL_PYRITE_NETMAP=",".join(
+                [f"tcp:{d}={p}" for d, p in self._ports.items()] + [f"udp:5353={self._mdns_port}"]
+            ),
+        )
+        # the script's own asyncio timeouts are silicon numbers: sitecustomize stretches them by HITL_PYRITE_TIME_SCALE (in env)
+        scale = float(os.environ.get("HITL_PYRITE_TIME_SCALE", "1"))
+        r = subprocess.run(
+            [sys.executable, *args], capture_output=True, text=True, env=env, cwd=self._dir,
+            timeout=None if timeout is None else timeout * max(scale, 1) * _PATIENCE,
+        )
+        return r
 
     def _hitl_capture(self, args: list[str]) -> str:
         """The WS2812 decoder peer on GPIO20 (channel 0): the first frame decoded after the call, as {pixels:[{r,g,b}]}."""
