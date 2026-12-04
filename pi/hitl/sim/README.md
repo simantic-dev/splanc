@@ -7,22 +7,24 @@ ESP32-C6. The on-hardware tests are not edited: `hitl_client.Reservation` become
 | Rig call | Served by |
 | --- | --- |
 | `acquire()` | temp dir + free localhost ports; the sim starts at the first flash (or at once if `HITL_PYRITE_IMAGE` is set) |
-| `scp_to` | copy into the temp dir |
-| `hitl-flash <bundle> [--monitor ...]` | `esptool merge_bin` of the bundle's `flash.json` into a 4 MB image, then a **sim restart** with it |
-| `hitl-monitor [--reset] --seconds N` | `--reset` restarts the sim (cold boot); returns the USB-Serial-JTAG text since boot |
-| Improv (`hitl_improv.py provision`) | pyrite's scripted BLE central (sim-fixtures `peers/ble/improv_central.py`) runs inside the scenario with the AP's SSID/PSK; its result is reported as `hitl_improv.py`'s JSON (`{ok, urls, state, device, join_s}`) |
+| `scp_to` | copy into the temp dir (`/tmp/x` on the rig is `<temp dir>/x` here) |
+| `hitl-flash <bundle> [--monitor ...]` | `esptool merge_bin` of the bundle's `flash.json` into a 4 MB image, then a **sim restart** with it (erased filesystem) |
+| `hitl-monitor [--reset] --seconds N` | `--reset` restarts the sim **from the flash the previous run left** (the sim dumps it at SIGTERM), so stored Wi-Fi credentials, the device cert and the filesystem survive like a chip reset; returns the USB-Serial-JTAG text of N sim seconds |
+| `python3 <shipped script>` (`hitl_improv.py provision`, `hitl_ble_player.py exchange`, `ble_name_watch.py`, `ble_identify.py`) | run locally; their `bleak` is `shims/python/bleak`, a bleak-compatible subset over sim-fixtures' host-driven BLE central (`peers/ble/host_central.py`). Improv with any credentials works, so the wrong-password and fresh-join gates run |
+| `python3 -c <probe>` to the DUT's LAN address (`stable_identity`) | run locally with `shims/python/sitecustomize.py` mapping `<dut ip>:443/80/81` to the gateway forwards and `:5353/udp` to the gateway's mDNS responder (`mdns:`) |
+| `printf ... > /dev/ttyACM0`, `timeout N cat /dev/ttyACM0` (wired `PROV`, console commands) | the scenario's `uart` bridge on `splanc.usj` (RX), and the USB-Serial-JTAG capture (TX) |
 | `forward(ip, port)` | the in-engine WPA2 AP's gateway forwards device 443/80/81 to localhost |
 | `wifi()` | the AP's `splanclab` / `splanc-pass-123` |
 | `hitl-capture --json` | WS2812 decoder peer (`peers/led/ws2812.py`) on GPIO20 (a second one listens on GPIO14); first frame decoded after the call, as `{pixels:[{r,g,b}]}` |
-| `ap_lock`, `assert_reachable`, serial capture | trivial no-ops (one DUT, own AP; the forward's connect is the reachability proof) |
+| `mkdir`, `ap_lock`, `assert_reachable`, serial capture | trivial (one DUT, own AP) |
 | anything else | `NotImplementedError` naming the missing capability |
 
 ## Setup
 
 1. A pyrite `sim` with the C6 Wi-Fi/BLE join, the AP, and the USB-Serial-JTAG work. At the time of writing these are on open pyrite PRs
-   (#5997, #6026, #6049 BLE + Improv + Wi-Fi join; #6074 AP; #6084 channels; #6006 USJ); build a local merge and point `PYRITE_SIM` at it.
-2. sim-fixtures checkout (ROM + peers): `PYRITE_SF=<path>` (needs `peers/ble/improv_central.py`, `peers/led/ws2812.py`,
-   `third-party/esp-rom/esp32c6_rom.elf`; `PYRITE_WS2812` overrides the decoder path).
+   (#5997, #6026, #6049 BLE + Improv + Wi-Fi join; #6074 AP; #6084 channels; #6006 USJ; #6097 host-driven BLE central + mDNS gateway); build a local merge and point `PYRITE_SIM` at it.
+2. sim-fixtures checkout (ROM + peers): `PYRITE_SF=<path>` (needs `peers/ble/host_central.py` + `host_central_client.py` (sim-fixtures PR #1923),
+   `peers/led/ws2812.py`, `third-party/esp-rom/esp32c6_rom.elf`; `PYRITE_WS2812` overrides the decoder path).
 3. esptool (`HITL_PYRITE_ESPTOOL`, default `~/.espressif/python_env/idf6.1_py3.15_env/bin/python -m esptool`).
 4. Python deps: `pip install protobuf grpcio-tools websockets fastapi pydantic numpy scipy`, generate `ledmapper_pb2`
    (`python -m grpc_tools.protoc -Ishared/protocol/proto --python_out=<gen> shared/protocol/proto/ledmapper.proto`),
@@ -51,18 +53,25 @@ python hitl_led_capture.py --ws-scheme wss --bundle $BUNDLE.tar  # led_capture_n
 * **hitl-flash restarts the sim** with the merged image instead of running esptool over RFC 2217: `--uart-tcp usj:<port>,rfc2217`
   (pyrite #6006) is single-machine only, and this scenario needs media (BLE, Wi-Fi AP). Every flash or `--reset` is a cold boot with
   an erased filesystem.
-* The Improv central starts with the boot, so the DUT is usually provisioned before the test asks; `provision` then reports the
-  recorded result. Credentials other than the AP's raise `NotImplementedError` (no wrong-password test).
-* **Time dilation**: the sim is 5-10x slower than silicon on a loaded host, so `HITL_PYRITE_TIME_SCALE=N` stretches the wall
-  timeouts the tests pass to `urlopen`, `socket.create_connection` and `websockets.connect` (the tests are not edited).
-* Serial "seconds" are not wall seconds: a monitor returns when its marker (`[ble] advertising`) appears, or after 8x the window.
+* **Time dilation**: the sim is 3-10x slower than silicon on a loaded host, so `HITL_PYRITE_TIME_SCALE=N` stretches the wall timeouts the tests
+  pass to `urlopen`, `socket.create_connection`, `websockets.connect` (open + ping) and, inside the rig-side scripts, `asyncio.wait_for`/`wait`.
+  A `sleep(s)` of a second or more in a test waits s seconds of the **sim's** clock (the newest serial timestamp), so "wait for the
+  debounced flash save" means device seconds. Budgets that are measured in wall seconds (`--join-budget`, `--wrong-budget`) still need
+  widening on the command line (the firmware's own serial clock is what the gates grade where they can).
+* Serial "seconds" are sim seconds: `hitl-monitor --seconds N` returns when the sim has run N seconds (bounded by 8N wall) and the BLE marker is up.
+* The Improv central is no longer scripted at boot: provisioning happens when the test asks, like on the rig.
+* The BLE address a scan reports has its top two bits forced set (the firmware's static random address); the sim's air PDU carries the public
+  one (pyrite#6110). The shim connects with what the air carried.
 
 ## Status
 
-See the results table in the PR description.
+See `RESULTS.md`.
 
-## Not served yet (raise NotImplementedError)
+## Not served (raises NotImplementedError, or fails with the reason)
 
-Host-driven BLE GATT (rename, player, capture, identify-blink tests) and mDNS lookups: pyrite has them on PR #6097
-(`peers/ble/host_central.py`, gateway `mdns:`) but they are not mapped here yet; only one BLE central fits a scenario.
-Also: AP station stats (`wifi_stations`), analyzer channel maps / second-channel capture (`--two-channel`), wrong-password Improv.
+* AP station stats (`wifi_stations`), analyzer channel maps and the second analyzer channel (`--two-channel`), a second DUT in one reservation.
+* Rig shell commands other than the ones above (iperf, tc, mount, `lan_relay.py`, the mesh RF controller).
+* Scan-response data (the device name in a BLE scan; pyrite#6111), BLE pairing, multicast mDNS groups (the gateway answers queries; it does not
+  show the device's goodbyes or announcements), an mDNS A record other than 127.0.0.1.
+
+See `RESULTS.md` for what passes.

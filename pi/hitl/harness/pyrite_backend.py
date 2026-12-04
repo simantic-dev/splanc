@@ -85,6 +85,10 @@ def _dilate_timeouts() -> None:
 _CURRENT: "PyriteReservation | None" = None
 
 
+def _stamp(t: float) -> str:  # serial_capture.py's line prefix, which the gates' parsers expect
+    return time.strftime("%H:%M:%S", time.gmtime(t)) + ".%03dZ " % int((t % 1) * 1000)
+
+
 def _dilate_sleeps() -> None:
     """A test's `sleep(s)` of a second or more waits for the DUT (a debounced flash save, a fallback, a lease): sleep s seconds of the
     sim's own clock (the newest serial timestamp), not wall seconds, which the sim spends at well under real time."""
@@ -127,6 +131,8 @@ class PyriteReservation(Reservation):
         self._proc: subprocess.Popen | None = None
         self._lock = threading.Condition()
         self._serial: list[str] = []  # USB-Serial-JTAG text of the current boot
+        self._history: list[str] = []  # the boots before it
+        self._stamps: list[float] = []  # wall time each line of _history + _serial arrived (the rig's capture stamps its lines)
         self._peer: list[str] = []  # stderr: [phone] / [strip] lines of the current boot
         self._t0 = 0.0
         self._vt = 0.0  # virtual seconds of the newest serial line
@@ -195,7 +201,7 @@ class PyriteReservation(Reservation):
         self._stop()
         if getattr(self, "_http", None):
             self._http.shutdown()
-        text = "".join(f"{ln}\n" for ln in self._serial)
+        text = "".join(f"{_stamp(t)}{ln}\n" for t, ln in zip(self._stamps, self._history + self._serial))
         if os.environ.get("HITL_PYRITE_LOGDIR"):  # the whole last boot's serial + peer log, for evidence
             with open(os.path.join(os.environ["HITL_PYRITE_LOGDIR"], f"{os.getpid()}.serial.log"), "w") as f:
                 f.write(text + "\n----- peers (sim stderr) -----\n" + "".join(f"{ln}\n" for ln in self._peer))
@@ -243,6 +249,7 @@ class PyriteReservation(Reservation):
         )
         sim = os.environ.get("PYRITE_SIM", "sim")
         with self._lock:
+            self._history += self._serial  # the rig's serial capture runs across resets: the gates grade every boot
             self._serial, self._peer = [], []
             self._vt, self._ubuf = 0.0, b""
         self._t0 = time.monotonic()
@@ -269,6 +276,7 @@ class PyriteReservation(Reservation):
                 for raw in done:
                     with self._lock:
                         sink.append(raw.decode("utf-8", "replace").rstrip("\r"))
+                        self._stamps.append(time.time())
                         self._lock.notify_all()
                 continue
             with self._lock:
@@ -412,7 +420,7 @@ class PyriteReservation(Reservation):
         scenario's `uart` bridge), `timeout N cat /dev/ttyACM0` is the serial text that follows (the sim's USJ capture)."""
         if not self._proc:
             raise ReserveError("no sim running: flash first")
-        cands = [cmd] + [t for t in shlex.split(cmd) if "printf" in t and "ttyACM0" in t]
+        cands = [t for t in shlex.split(cmd) if "printf" in t and "ttyACM0" in t] + [cmd]  # a `sh -c` wrapper first: its text is unquoted
         data = b""
         for c in cands:
             end = c.find("> /dev/ttyACM0")
@@ -426,7 +434,7 @@ class PyriteReservation(Reservation):
         m = re.search(r"timeout\s+([\d.]+)\s+cat\s+/dev/ttyACM0", cmd)
         window = float(m.group(1)) if m else 0.0
         with self._lock:
-            mark = len(self._serial)
+            mark, vt0 = len(self._serial), self._vt
         end_at = time.monotonic() + window * _PATIENCE
         prov = data.startswith(b"PROV ")
         lease = re.compile(r"DHCP LEASE ACQUIRED|TCP LISTEN on|PROV re-received|\[wire\] PROV.*(fail|reject)", re.I)
@@ -434,8 +442,7 @@ class PyriteReservation(Reservation):
         sock.settimeout(0.2)
         try:
             sock.sendall(data)
-            quiet_since, lease_vt = time.monotonic(), None
-            seen = mark
+            lease_vt = None
             while time.monotonic() < end_at and self._proc and self._proc.poll() is None:
                 try:
                     sock.recv(65536)
@@ -443,14 +450,12 @@ class PyriteReservation(Reservation):
                     pass
                 with self._lock:
                     tail = self._serial[mark:]
-                if len(tail) != seen:
-                    seen, quiet_since = len(tail), time.monotonic()
                 if prov and lease.search("\n".join(tail)):
                     # the rig's capture runs its whole window: the firmware persists fresh credentials ~15 s after the lease
                     lease_vt = self._vt if lease_vt is None else lease_vt
                     if self._vt >= lease_vt + 20:
                         break
-                if not prov and tail and time.monotonic() - quiet_since > 2.0:
+                if not prov and self._vt >= vt0 + max(window, 1.0):  # the rig's `timeout N cat`: N seconds of the DUT's clock
                     break
         finally:
             sock.close()
