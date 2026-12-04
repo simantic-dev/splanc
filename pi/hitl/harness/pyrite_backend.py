@@ -12,6 +12,7 @@ Rig-side `python3 <script>` commands run locally against the bleak shim (sim/shi
 from __future__ import annotations
 
 import atexit
+import base64
 import json
 import os
 import re
@@ -322,6 +323,11 @@ class PyriteReservation(Reservation):
             argv.pop(0)  # leading VAR=value (PYTHONPATH=/tmp ...)
         if not argv:
             raise NotImplementedError("empty command")
+        shipped = re.fullmatch(r"echo (\S+) \| base64 -d > (/tmp/\S+) && (.+)", str(remote_cmd))
+        if shipped:  # a script sent inline, then run
+            with open(self._local(shipped.group(2)), "wb") as f:
+                f.write(base64.b64decode(shipped.group(1)))
+            return self.ssh(shipped.group(3), capture=capture, timeout=timeout)
         if "/dev/ttyACM0" in str(remote_cmd):
             return self._tty(str(remote_cmd))
         tool = os.path.basename(argv[0])
