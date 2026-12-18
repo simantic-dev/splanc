@@ -2,9 +2,12 @@
 //! to needs to command the whole mesh, and what a member needs to answer it.
 //!
 //! - **The relay allow-list** ([`relay_arm`]): the `ClientMessage` arms a member dispatches
-//!   when they arrive over the mesh. Live look control only: effect selection, uniforms,
+//!   when they arrive over the mesh. Live look control: effect selection, uniforms,
 //!   brightness, crossfade, keypoint blends, and an effect upload small enough for one mesh
-//!   packet. Never firmware updates, renames, Wi-Fi credentials or policy, trust, kiosk, or
+//!   packet; and the group's wall-clock schedule (RTC PR-8, D-564: the app writes the same
+//!   rules to every member of a group through the gateway, and each lamp fires its own):
+//!   `set_schedule`, `delete_schedule` and `set_clock_config` (the location sun rules need).
+//!   Never firmware updates, renames, Wi-Fi credentials or policy, trust, kiosk, or
 //!   anything that reads bulk state. The gateway checks it before sending; every member checks
 //!   it again before dispatching (a member never trusts the sender's check).
 //! - **Scheduling** ([`with_apply_at`]): the gateway stamps `apply_at_ms` (on the mesh's show
@@ -16,6 +19,9 @@
 //!   firmware, uptime, heap, fps, brightness, mesh-time state and error, last error.
 //! - **Topology** ([`crate::topo::TopoMsg`], `STATUS` port next to the status): room pose and
 //!   radio neighbours, kept per member on every node.
+//! - **Clock status** ([`crate::wallclock::ClockStatus`], `STATUS` port, its own small packet
+//!   so an older gateway keeps decoding the 27-byte status): the wall clock's source and
+//!   error (RTC PR-8).
 //! - **Aggregation** ([`Fanout`]): the gateway's member table (from adverts, status and
 //!   replies) and its pending operations; an operation completes when every expected member
 //!   answered or its timeout passed, and becomes one [`OpResult`] (the app's `MeshResult`).
@@ -25,6 +31,7 @@
 use crate::backhaul::NodeId;
 use crate::ports::Targets;
 use crate::topo::{Topo, TopoMsg};
+use crate::wallclock::ClockStatus;
 
 /// `ClientMessage` arm numbers (ledmapper.proto) the relay policy names.
 pub mod arm {
@@ -44,10 +51,20 @@ pub mod arm {
     pub const MESH_ADMIN: u32 = 101;
     /// A deck's `shared state` (a catch-up's state blob; docs/design/fx-mesh-state-and-agents.md).
     pub const SET_FX_STATE: u32 = 102;
+    /// Wall clock and schedules (RTC; docs/design/schedule.md).
+    pub const SET_WALL_CLOCK: u32 = 111;
+    pub const SET_CLOCK_CONFIG: u32 = 113;
+    pub const SET_SCHEDULE: u32 = 114;
+    pub const DELETE_SCHEDULE: u32 = 115;
+    /// A fixture's LED-groups module (docs/design/led-groups.md §5.2): a gateway sends it
+    /// as a blob to the targeted members, applied on arrival; never to every member.
+    pub const SUBMIT_MODULE: u32 = 144;
 }
 
-/// The arms a member dispatches from the mesh (module docs).
-pub const RELAYED: [u32; 7] = [
+/// The arms a member dispatches from the mesh (module docs). Not `set_wall_clock`: wall time
+/// reaches members as the `CLOCK` record on mesh time ([`crate::wallclock`]), which a relayed
+/// control's arrival time (hops, retries) can't match.
+pub const RELAYED: [u32; 11] = [
     arm::SUBMIT_EFFECT,
     arm::SET_EFFECT,
     arm::SET_UNIFORMS,
@@ -55,6 +72,10 @@ pub const RELAYED: [u32; 7] = [
     arm::SET_CROSSFADE,
     arm::BLEND_KEYPOINTS,
     arm::SET_FX_STATE,
+    arm::SET_CLOCK_CONFIG,
+    arm::SET_SCHEDULE,
+    arm::DELETE_SCHEDULE,
+    arm::SUBMIT_MODULE,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -245,6 +266,13 @@ pub const STATUS_LEN: usize = 27;
 pub const STATUS_EVERY_US: i64 = 10_000_000;
 /// A member is listed while heard (advert, status, reply) within this long.
 pub const MEMBER_STALE_US: i64 = 30_000_000;
+/// How long a member that left (ejected or revoked: [`Fanout::forget`]) is not listed again
+/// on what is still on its way from it: frames it sent before the command reached it, queued
+/// in this gateway's RX ring or relayed by a neighbour. The mesh_app_e2e eject listed the
+/// ejected fixture again ("Fixture FFCC · Not synced yet", no status) for the full
+/// [`MEMBER_STALE_US`] after the forget, the fixture itself silent 3.6 ms after the command.
+pub const GONE_US: i64 = 5_000_000;
+const GONE: usize = 4;
 
 /// A member's status (design §5.4, the compact subset a C6 gateway keeps).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -319,6 +347,8 @@ pub struct Member {
     pub status_us: i64,
     /// Its room pose, neighbours and hop count ([`crate::topo`]).
     pub topo: Topo,
+    /// Its wall clock's source and error, and when it said so (RTC PR-8).
+    pub clock: Option<(ClockStatus, i64)>,
 }
 
 /// One relayed control the gateway is collecting answers for (or has finished).
@@ -371,6 +401,8 @@ pub struct Fanout<const N: usize> {
     /// The last finished operation (`MeshState.last_result`).
     pub last: Option<OpResult<N>>,
     pub stats: FanoutStats,
+    /// Members that left, until when they stay unlisted ([`GONE_US`]).
+    gone: [Option<(NodeId, i64)>; GONE],
 }
 
 impl<const N: usize> Default for Fanout<N> {
@@ -387,45 +419,67 @@ impl<const N: usize> Fanout<N> {
             done: [None; DONE],
             last: None,
             stats: FanoutStats { ops: 0, complete: 0, timed_out: 0, replies: 0, stray_replies: 0, statuses: 0, evicted: 0 },
+            gone: [None; GONE],
         }
     }
 
-    /// `node` was heard from (an advert, a status, a reply): keep it listed.
-    pub fn touch(&mut self, now_us: i64, node: NodeId) -> &mut Member {
+    /// `node` was heard from (an advert, a status, a reply): keep it listed. None (not
+    /// listed) for a member that left within [`GONE_US`].
+    pub fn touch(&mut self, now_us: i64, node: NodeId) -> Option<&mut Member> {
+        if self.gone.iter().flatten().any(|&(n, until)| n == node && now_us < until) {
+            return None;
+        }
         let i = self
             .members
             .iter()
             .position(|m| m.is_some_and(|m| m.node == node))
             .or_else(|| self.members.iter().position(|m| m.is_none()))
             .unwrap_or_else(|| (0..N).min_by_key(|&i| self.members[i].map_or(i64::MIN, |m| m.seen_us)).unwrap_or(0));
-        let m = self.members[i].get_or_insert(Member { node, seen_us: now_us, status: None, status_us: 0, topo: Topo::EMPTY });
+        let m = self.members[i].get_or_insert(Member { node, seen_us: now_us, status: None, status_us: 0, topo: Topo::EMPTY, clock: None });
         if m.node != node {
-            *m = Member { node, seen_us: now_us, status: None, status_us: 0, topo: Topo::EMPTY };
+            *m = Member { node, seen_us: now_us, status: None, status_us: 0, topo: Topo::EMPTY, clock: None };
         }
         m.seen_us = now_us;
-        m
+        Some(m)
     }
 
     /// `node` left the mesh (ejected or revoked by the admin): stop listing it now, not
     /// [`MEMBER_STALE_US`] later.
-    pub fn forget(&mut self, node: NodeId) {
+    /// What it sent before it left is not taken for its being heard (for [`GONE_US`]).
+    pub fn forget(&mut self, now_us: i64, node: NodeId) {
         for m in self.members.iter_mut() {
             if m.is_some_and(|m| m.node == node) {
                 *m = None;
             }
         }
+        let i = self
+            .gone
+            .iter()
+            .position(|g| g.is_none_or(|(n, until)| n == node || now_us >= until))
+            .unwrap_or_else(|| (0..GONE).min_by_key(|&i| self.gone[i].map_or(i64::MIN, |g| g.1)).unwrap_or(0));
+        self.gone[i] = Some((node, now_us + GONE_US));
     }
 
     pub fn on_status(&mut self, now_us: i64, node: NodeId, s: StatusMsg) {
         self.stats.statuses += 1;
-        let m = self.touch(now_us, node);
-        m.status = Some(s);
-        m.status_us = now_us;
+        if let Some(m) = self.touch(now_us, node) {
+            m.status = Some(s);
+            m.status_us = now_us;
+        }
     }
 
     /// A member's topology message ([`crate::topo`]).
     pub fn on_topo(&mut self, now_us: i64, node: NodeId, t: &TopoMsg) {
-        self.touch(now_us, node).topo.apply(now_us, t);
+        if let Some(m) = self.touch(now_us, node) {
+            m.topo.apply(now_us, t);
+        }
+    }
+
+    /// A member's clock status ([`crate::wallclock::ClockStatus`]).
+    pub fn on_clock(&mut self, now_us: i64, node: NodeId, c: ClockStatus) {
+        if let Some(m) = self.touch(now_us, node) {
+            m.clock = Some((c, now_us));
+        }
     }
 
     /// Hops a status-port message from `node` took to get here (1 = a direct neighbour).
@@ -554,6 +608,11 @@ impl<const N: usize> Fanout<N> {
     pub fn pending(&self) -> usize {
         self.ops.iter().flatten().count()
     }
+
+    /// Is operation `op_id` still collecting answers?
+    pub fn has_op(&self, op_id: u32) -> bool {
+        self.ops.iter().flatten().any(|o| o.op_id == op_id)
+    }
 }
 
 #[cfg(test)]
@@ -575,6 +634,13 @@ mod tests {
         assert_eq!(relay_arm(&[0xda, 0x01, 3, 0x0a, 1, b'x']), Err(Refuse::NotAllowed(27)));
         assert_eq!(relay_arm(&[0xb2, 0x04, 0]), Err(Refuse::NotAllowed(70)));
         assert_eq!(relay_arm(&[0xd2, 0x05, 0]), Err(Refuse::NotAllowed(90)));
+        // A group's schedule goes to every member (RTC PR-8); wall time itself does not.
+        assert_eq!(relay_arm(&[0x92, 0x07, 0]), Ok(arm::SET_SCHEDULE));
+        assert_eq!(relay_arm(&[0x9a, 0x07, 0]), Ok(arm::DELETE_SCHEDULE));
+        assert_eq!(relay_arm(&[0x8a, 0x07, 0]), Ok(arm::SET_CLOCK_CONFIG));
+        assert_eq!(relay_arm(&[0xfa, 0x06, 0]), Err(Refuse::NotAllowed(arm::SET_WALL_CLOCK)));
+        // A group module (field 144: key 0x82 0x09).
+        assert_eq!(relay_arm(&[0x82, 0x09, 0]), Ok(arm::SUBMIT_MODULE));
         // Trailing bytes, a varint arm, a short body, nothing.
         let mut b = brightness();
         b.push(0);
@@ -631,8 +697,16 @@ mod tests {
         // An ejected member drops out at once.
         f.touch(200, 9);
         assert_eq!(f.live(300).filter(|m| m.node == 9).count(), 1);
-        f.forget(9);
+        f.forget(300, 9);
         assert_eq!(f.live(300).filter(|m| m.node == 9).count(), 0);
+        // What it sent before it left (a queued advert, a relayed status) does not list it
+        // again; once GONE_US has passed, being heard does (it was added back).
+        assert!(f.touch(310, 9).is_none());
+        f.on_status(320, 9, StatusMsg::default());
+        assert_eq!(f.live(400).filter(|m| m.node == 9).count(), 0);
+        assert!(f.touch(300 + GONE_US, 9).is_some());
+        assert_eq!(f.live(300 + GONE_US).filter(|m| m.node == 9).count(), 1);
+        f.forget(300 + GONE_US, 9);
         // A stale member drops out of "all"; a timeout reports the silent one missing.
         assert_eq!(f.begin(MEMBER_STALE_US + 10_000, 0, 8, 31, &Targets::All, 1_000, 1), 0);
         assert!(f.take_done().unwrap().complete);

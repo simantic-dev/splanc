@@ -14,9 +14,13 @@ import {
   compileScript,
   deriveLedTopology,
   FxPreview,
+  generateGroupModule,
   installFxModules,
+  type FxGroupModule,
+  type FxGroups,
   type FxCompiled,
   type FxSymbol,
+  type FxLimits,
 } from "../../web/src/fx/preview";
 import type { ReplayVm } from "../../web/src/fx/fxDebug";
 import { parseFxbTextures, type FxbTexture } from "../../web/src/net/fxbTextures";
@@ -120,8 +124,8 @@ export interface CompileOutcome {
 }
 
 /** Compile effect source with the host compiler matching this bundle's firmware. */
-export async function compile(source: string, tc?: Toolchain): Promise<CompileOutcome> {
-  const r: FxCompiled = await withToolchain(tc, () => compileScript(source));
+export async function compile(source: string, tc?: Toolchain, limits?: FxLimits): Promise<CompileOutcome> {
+  const r: FxCompiled = await withToolchain(tc, () => compileScript(source, limits ? { limits } : {}));
   return {
     ok: r.ok,
     diagnostics: r.ok ? r.diagnostics : [...r.diagnostics, ...(await newerFeatureHint(source, tc))],
@@ -159,6 +163,17 @@ async function newerFeatureHint(source: string, tc: Toolchain | undefined): Prom
         `or avoid those features.`,
     },
   ];
+}
+
+/** A group-module generator (web/src/fx/groupLink.ts ModuleGenerator) bound to a
+ * player's toolchain; one whose compiler predates LED groups falls back to this bundle's
+ * (the module format is the same for every compiler that has it). */
+export function groupModuleGenerator(tc?: Toolchain) {
+  return async (core: Uint8Array, groups: FxGroups | null, leds: number, gh: number, max: number): Promise<FxGroupModule> => {
+    const r = await withToolchain(tc, () => generateGroupModule(core, groups, leds, gh, max));
+    if (r.ok || tc === undefined || !/no LED groups/.test(r.report.error ?? "")) return r;
+    return withToolchain(undefined, () => generateGroupModule(core, groups, leds, gh, max));
+  };
 }
 
 /** The source lints of `source` from this bundle's own compiler (the lints are
@@ -201,6 +216,9 @@ export async function preview(opts: {
   imageWidth?: number;
   /** The player's version-matched toolchain (default: this bundle's). */
   toolchain?: Toolchain;
+  /** The fixture's group module (LED groups): linked so group queries preview as on the
+   * device; absent = every query at its default. */
+  link?: { fxm: Uint8Array; groupsHash: number };
 }): Promise<PreviewFrame[]> {
   return withToolchain(opts.toolchain, () => previewNow(opts));
 }
@@ -213,6 +231,7 @@ async function previewNow(opts: {
   uniforms?: Record<string, UniformInput>;
   fps?: number;
   imageWidth?: number;
+  link?: { fxm: Uint8Array; groupsHash: number };
 }): Promise<PreviewFrame[]> {
   const { fxb, manifest, bundle } = opts;
   const leds = bundle.map?.leds ?? [];
@@ -232,6 +251,7 @@ async function previewNow(opts: {
       sim.setUniform(u.slot, coerce(u, v));
     }
     sim.setTopology(deriveLedTopology(bundle.map, bundle.topology ?? undefined));
+    if (opts.link && opts.link.fxm.length > 0) sim.linkModule(opts.link.fxm, Math.max(n, bundle.map?.ledCount ?? 0), opts.link.groupsHash);
     const pos = new Float32Array(n * 3);
     leds.forEach((l, i) => pos.set(l.xyz, i * 3));
 

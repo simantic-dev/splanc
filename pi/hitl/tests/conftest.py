@@ -8,6 +8,7 @@ import pytest
 _SELECTION_ENV = (
     "HITL_SKU",
     "HITL_EXCLUDE_HOSTS",
+    "HITL_TEST_EXCLUDE_HOSTS",
     "HITL_TAG",
     "HITL_HOSTS",
     "HITL_SERVERS",
@@ -21,3 +22,11 @@ def clean_hitl_env(monkeypatch):
     for name in _SELECTION_ENV:
         monkeypatch.delenv(name, raising=False)
     return monkeypatch
+
+
+@pytest.fixture(autouse=True)
+def _rigs_serve_an_ap(monkeypatch):
+    """The routing tests' fake rigs don't model the provisioning AP, so turn off the
+    AP-only routing (hitl_client.needs_rig_ap) by default; test_rig_ap_routing.py
+    clears this to test it."""
+    monkeypatch.setenv("HITL_NEEDS_AP", "0")

@@ -39,11 +39,14 @@ import time
 from contextlib import ExitStack
 
 from hitl_client import Reservation
+from mesh_gang import acquire_gang, export_serial_log
 from mesh_spike_core import (
     DELIVERY_MIN,
+    DISCOVERY_ANSWER,
     RxStat,
     Scenario,
     TxStat,
+    discovery_state,
     lost_seqs,
     parse_line,
     retries_proven,
@@ -87,7 +90,7 @@ class Dut:
 
     def start(self, seconds: float) -> None:
         since = self.mark()  # a restarted bridge must not match the last one's banner
-        cmd = f"python3 -u /tmp/mesh_serial_bridge.py --seconds {seconds:.0f}"
+        cmd = f"python3 -u {self.res.tmp}/mesh_serial_bridge.py --seconds {seconds:.0f}"
         argv = self.res._ssh_base() + [
             f"{self.res.user}@{self.res.host}",
             "sh",
@@ -161,6 +164,27 @@ class Dut:
         self.send(line)
         return self.mesh(kind, m, timeout, **match)
 
+    def discovery_off(self, timeout: float = 10.0) -> dict[str, bool]:
+        """Stop open-mesh discovery for this boot; returns the state it found.
+
+        Since #721 a mainline C6 in no mesh turns its mesh on at every boot to listen for an
+        open mesh (mesh.md §7.3a, `MESH DISCOVER`): the expected state of a fresh boot, so a
+        `MESH ON` then answers `ok on (already)` (no fresh block, no `heap after_on`) and a
+        "mesh off" baseline is not off. `MESH DISCOVER off` turns a listener's mesh off and
+        holds until the next boot only: call this again after every reset, before the
+        baseline / `MESH ON`. A DUT latched onto an open mesh (still listening) is turned off.
+        """
+        m = self.mark()
+        self.send("MESH DISCOVER")
+        found = discovery_state(self.wait_raw(DISCOVERY_ANSWER, timeout, m))
+        m = self.mark()
+        self.send("MESH DISCOVER off")
+        now = discovery_state(self.wait_raw(DISCOVERY_ANSWER, timeout, m))
+        if now and now["listening"]:
+            self.cmd("MESH OFF", "ok", timeout)
+        self.log.write(f"#! discovery at entry: {found}; now off\n")
+        return found or {}
+
     def since(self, i: int) -> list[str]:
         with self.cv:
             return [t for _, t in self.lines[i:]]
@@ -200,6 +224,9 @@ class Dut:
             except Exception:  # noqa: BLE001
                 self.proc.kill()
         self.log.close()
+        # CI keeps every DUT's console (the bridge owns the tty, so hitl_client's own
+        # serial capture is off): a failure comes with its firmware log.
+        export_serial_log(self.log.name, self.res.id or "")
 
 
 class Bench:
@@ -275,9 +302,9 @@ class Bench:
 
 
 def _flash(res: Reservation, bundle: str, label: str) -> str:
-    res.scp_to([bundle], "/tmp/")
+    res.scp_to([bundle])
     p = res.ssh_serialized(
-        f"hitl-flash /tmp/{os.path.basename(bundle)} --erase-fs --monitor --monitor-seconds 12",
+        f"hitl-flash {res.tmp}/{os.path.basename(bundle)} --erase-fs --monitor --monitor-seconds 12",
         capture=True,
         timeout=240,
     )
@@ -288,7 +315,7 @@ def _flash(res: Reservation, bundle: str, label: str) -> str:
 
 
 def _ble_hold(res: Reservation, address: str, seconds: float, out: list) -> None:
-    cmd = f"cd /tmp && python3 -u mesh_ble_hold.py --address {address} --seconds {seconds:.0f}"
+    cmd = f"cd {res.tmp} && python3 -u mesh_ble_hold.py --address {address} --seconds {seconds:.0f}"
     p = res.ssh(cmd, capture=True, timeout=seconds + 120)
     out.append(((p.stdout or "") + (p.stderr or "")).strip())
 
@@ -304,9 +331,10 @@ def run(args: argparse.Namespace) -> int:
     results: dict = {"args": {k: v for k, v in vars(args).items()}, "units": {}}
     with ExitStack() as stack:
         duts: list[Dut] = []
-        for i, unit in enumerate(args.units or [None, None]):
-            r = Reservation(server=args.server, owner=args.owner, device=unit, sku="esp32c6")
-            stack.enter_context(r)
+        # One rig's DUTs, all or none (mesh_gang: no split rigs, no deadlock in CI).
+        for i, r in enumerate(
+            acquire_gang(stack, args.units or [None, None], args.server, args.owner)
+        ):
             _log(f"[mesh_spike] reserved {r._unit} ({r.id})")
             d = Dut(r, "ab"[i], args.out)
             stack.callback(d.close)
@@ -354,7 +382,7 @@ def run(args: argparse.Namespace) -> int:
             d.ble_mac = m.group(1).lower() if m else ""
             with open(os.path.join(args.out, f"flash-{d.label}.log"), "w") as f:
                 f.write(boot[d.label])
-            d.res.scp_to(shipped, "/tmp/")
+            d.res.scp_to(shipped)
             d.start(args.bridge_seconds)
         # Desk #67: a dev-only site key per run (never logged), the M2 envelope on.
         site_key = secrets.token_hex(16)

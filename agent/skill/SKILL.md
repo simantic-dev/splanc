@@ -21,8 +21,25 @@ whole cycles after a few minutes of uptime). Keep a `state` phase per rate and
 advance it in `update()`: `ph = fract(ph + dt * speed);`, then use `ph` in
 `shade()`. Details and the oscillator / scroll / fixed-point forms:
 `effect-language.md` § Rate controls. `compile_effect` warns when it sees the
-pattern; fix the warning like an error. Plain `time` (`fract(led.s - time)`,
-`sin(time * 0.7)`) is fine when no knob scales it.
+pattern; fix the warning like an error. A literal rate on `time`
+(`sin(time * 0.7)`) can't jump, but see the next rule.
+
+## Authoring rule: effects run indefinitely — keep every `state` bounded
+
+Effects run for days and months. A `state` that `update()` only ever grows
+(`ga = ga + gimbal * dt;`) stalls: once it is large, `dt * rate` falls below
+float precision and the effect freezes (after ~10 days at 0.15/s, or at once
+after one long frame); a `fixed` one wraps and jumps. Wrap every advanced value:
+`ga = fract(ga + gimbal * dt);` (used through `sin(ga * 6.2832)`/`fract`, the
+wrap is invisible), `mod(ox + dt * speed, 8.0)` for a noise offset, or carry the
+whole cycles into a bounded offset when they matter. Raw `time` loses precision
+the same way (1/32 s after ~3 days), so long-running motion comes from wrapped
+phases too, on fixtures kept in step by `align_time` as well: there use
+`phase_sync(ph, speed);` (exact, any speed, and a fixture that joins mid-show
+lands in step; effect format 5) or `phase_step(ph, speed);` (format 4, fixtures
+that start together).
+`compile_effect` warns on unbounded accumulators. Details: `effect-language.md`
+§ Run indefinitely and § Fixtures in step.
 
 ## Which players
 
@@ -65,6 +82,13 @@ With several targets the result is one entry per player (`ok`, `result` or
    after `set_fixture_pose`, before writing geometry-dependent effects.
 4. Read `splanc://effect/active` (or call `list_uniforms`): which effect is
    running and what its knobs are.
+5. LED groups: the summary's `groups` (null when none) shows the fixture's named
+   parts (`core.face1`, `tips.tip3`, ...). `get_groups` reads them, `suggest_groups`
+   proposes some from the shape (it writes nothing), `set_groups` writes them
+   (ask before replacing or deleting the user's groups), and
+   `plot_fixture {color_by: "group"}` shows them. Effects query them with
+   `in_group("p")`, `group_index`, `group_count`, `group_t`, `group_child_t`
+   (`effect-language.md` "Groups"; `geometry.md` "Finding and defining groups").
 
 ## Changing the mood — prefer uniforms
 
@@ -241,8 +265,14 @@ effect:
    first and reports it, but the estimate is uncalibrated and never blocks a
    deploy (it can read high or low; an over-budget estimate comes back as
    `estimate_note`, so always measure), then uploads and activates
-   everywhere. A player holds one effect at a time; the hub remembers the
-   previous one per player.
+   everywhere. With several players it loads the effect on every one first
+   (the running effect keeps playing) and then starts it on all of them on
+   one scheduled frame of their shared clock, so they start in step: no need
+   to reach for `crossfade_to` just to start together. The result's `start`
+   names anyone that couldn't be scheduled (older firmware starts on arrival,
+   a player without a shared clock is timed from the hub) or failed; the
+   others still start together. The hub remembers the previous effect per
+   player.
 5. `measure_effect {seconds: 5, rollback_on_overrun: true}` — on-device frame cost
    vs budget (mean/max ms and per-window means) and `current_fps`: the player
    autoscales each effect between 25 and 80 fps (cheaper = smoother). An effect
@@ -302,7 +332,9 @@ Several players fade together on one clock. It checks frame cost like
 loaded, so `rollback_effect {seconds: 3}` fades back to it — even one the user
 started from the app. `list_decks` tells you which deck is live; uniform and
 keypoint tools follow it. Deck B doesn't survive a reboot (deck A's effect comes
-back), so for a permanent change finish with `deploy_effect`, or say so.
+back), so for a permanent change finish with `deploy_effect`, or say so. Use
+`crossfade_to` for a blend; for a plain switch that starts in step, `deploy_effect`
+already does that.
 
 ## Without MCP: the CLI
 

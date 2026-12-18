@@ -41,6 +41,9 @@ void lm_player_set_identity(const uint8_t *mac, size_t mac_len,
 // LM_GIT_DIRTY / LM_VERSION).
 void lm_player_set_build_info(const uint8_t *commit, size_t commit_len, bool dirty,
                               const uint8_t *version, size_t version_len);
+// Why the device last restarted (proto LastReset: 1 power-on, 2 software, 3 crash,
+// 4 watchdog, 5 brownout, 6 external, 7 deep sleep), echoed in welcome.last_reset.
+void lm_player_set_last_reset(uint32_t reason);
 // A run-time feature appended to welcome.features and the agent manifest (the flash:
 // "flash_<jedec>_suspend_on|off").
 void lm_player_set_extra_feature(const uint8_t *f, size_t len);
@@ -66,6 +69,9 @@ int32_t lm_mdns_respond(const uint8_t *query, size_t qlen, uint16_t src_port,
 // An unsolicited mDNS announcement of every record (send to 224.0.0.251:5353);
 // returns its length or <0.
 int32_t lm_mdns_announce(const uint8_t *ip, uint8_t *out, size_t cap);
+// After a rename: a goodbye (TTL 0) for the name the last announcement carried (send to
+// 224.0.0.251:5353, then announce); 0 when there is nothing to withdraw, <0 on error.
+int32_t lm_mdns_goodbye(const uint8_t *ip, uint8_t *out, size_t cap);
 // Room pose (set_fixture_pose): change generation (poll after each message) and
 // whether the last change asked to be persisted (commit, unset = true).
 uint32_t lm_fixture_pose_gen(void);
@@ -107,6 +113,25 @@ const uint8_t *lm_fx_stage_cancel(void);
 // lm_sched_apply bit 8: the staged frame is due; load it with lm_fx_staged_apply (bits back)
 // on a deep stack (mesh_glue's tick stack: a load does not fit the render task's).
 uint32_t lm_fx_staged_apply(void);
+// The last start-values outcome (set_uniforms{effect_id}) as one "[fx] start values ..." line
+// (NUL-terminated) into out, once; 0 when none. Loop task, under the player mutex.
+size_t lm_fx_values_line(uint8_t *out, size_t cap);
+// A direct upload held for its start ("fx_hold", D-680): submit_effect{hold} is copied by
+// the transport (lm_fx_is_hold) and held (lm_fx_hold: reply into out; *kept = 1 keep the
+// copy, *replaced = an earlier held copy to free); a set_effect naming it makes it due and
+// the render task loads it as above, on the stack in front of the frame
+// (lm_fx_direct_pending: that frame, or null for the mesh's). lm_fx_direct_take: the
+// outcome (1 loaded, 2 refused, 0 none; *persist = 1 a deck-A activate: persist it), then
+// free. lm_fx_direct_expire: a held copy nobody started within max_ms, or null.
+// lm_player_handle for a frame replayed from flash (fs_replay): a persisted held load
+// (stored as its submit_effect{hold}) loads instead of being refused as a hold.
+int32_t lm_player_replay(const uint8_t *data, size_t len, int64_t now_ms, uint8_t *out, size_t out_cap);
+uint32_t lm_fx_is_hold(const uint8_t *frame, size_t len);
+int32_t lm_fx_hold(const uint8_t *frame, size_t len, int64_t now_ms, uint8_t *out, size_t out_cap, uint32_t *kept,
+                   const uint8_t **replaced);
+const uint8_t *lm_fx_direct_pending(void);
+uint32_t lm_fx_direct_take(const uint8_t **frame, size_t *len, uint32_t *persist);
+const uint8_t *lm_fx_direct_expire(int64_t now_ms, int64_t max_ms);
 // The look a mesh catch-up carries besides the effect: len(2) || ClientMessage frames
 // (deck A's uniforms, brightness, crossfade). Returns the length, -1 if `cap` is too small.
 int32_t lm_fx_scene_frames(uint8_t *out, size_t cap);
@@ -156,6 +181,32 @@ typedef int32_t (*lm_fxs_write_fn)(const uint8_t *name, size_t name_len, const u
 void lm_fxs_set_store(lm_kp_read_fn read, lm_fxs_write_fn write, lm_kp_remove_fn remove);
 // Whether the submit_effect just handled went to the store (not persisted as deck A's).
 bool lm_fxs_last_was_store(void);
+// -- LED groups (docs/design/led-groups.md) ------------------------------------
+// After a submit_groups that answered result_ready: whether groups are stored (false:
+// it was a clear). lm_groups_forget: the frame could not be persisted, so drop them.
+bool lm_groups_stored(void);
+void lm_groups_forget(void);
+uint32_t lm_groups_hash(void);
+// Implemented by the app (main.cpp): `cap` bytes from byte `file_off` of the stored
+// submit_groups frame into `out`; the bytes read, < 0 on an error.
+int32_t lm_groups_read(uint32_t file_off, uint8_t *out, size_t cap);
+// Group modules (feature "fx_link", ffi.rs gm.rs). After a submit_module that answered
+// result_ready: write req[*off .. *off + *len] as /lfs/gm/<*hash>.fxm and delete the module
+// *evict (0 = none); false when there is nothing to write.
+bool lm_gm_persist(uint32_t *hash, uint32_t *off, uint32_t *len, uint32_t *evict);
+// Boot: a module found in /lfs/gm; returns one to delete (over the 12 kept), or 0.
+uint32_t lm_gm_seed(uint32_t hash);
+// The mesh code of the last submit_module (0 ok, 0xb020 stale, 0xb021 bad, 0xb022 too large).
+uint32_t lm_gm_last_code(void);
+// A submit_module frame checked alone (0, or the code it would be refused with).
+uint32_t lm_gm_check(const uint8_t *frame, size_t len);
+// The import hash of a submit_effect frame's effect (0 = none): read its module ahead.
+uint32_t lm_gm_effect_import_hash(const uint8_t *frame, size_t len);
+// The last link bake: us, max us, LEDs, lanes, live slots, region bytes, bake count.
+void lm_gm_bake_stats(uint32_t out[7]);
+// Implemented by the app (main.cpp): the stored module for `import_hash` into `out`; its
+// length, 0 when none, < 0 on an error or when it does not fit `cap`. Under the player mutex.
+int32_t lm_gm_fetch(uint32_t import_hash, uint8_t *out, size_t cap);
 // load_stored_effect: the record ("fxs.<n>") the frame names, or -1. Then, under the
 // player mutex, load the staged record `rec`; the reply goes to out (its length is
 // returned). *persist_len > 0: rec[*persist_off ..] is the submit_effect frame to
@@ -400,6 +451,8 @@ bool lm_osc_mailbox_bind(uint8_t *mem);
 bool lm_osc_mailbox_bound(void);
 uint32_t lm_osc_post(const uint8_t *data, size_t len);
 uint32_t lm_osc_drain(void);
+// rx, posted, coalesced, dropped, drains, fill_max, capacity (since boot); false before bind.
+bool lm_osc_stats(uint32_t out[7]);
 // Live-control mailbox (docs/design/live-control.md): lm_live_post stashes a seq'd,
 // uncommitted set_uniforms for the next frame and arms its ControlAck (returns the seq;
 // 0 = not a live move, dispatch normally); lm_live_drain applies the waiting moves at a
@@ -500,6 +553,13 @@ uint32_t lm_fps_net_share_ms(uint32_t cpu_us);
 void lm_fps_set_reserve(bool on, uint32_t grid_us);
 // True while a reserve is in effect.
 bool lm_fps_reserved(void);
+// The crossfade hold (D-692): file the frame's render compute (cpu_us) under the decks
+// that shaded it and hold the rung both decks' measured compute fits while they shade
+// (or a queued glide starts within lookahead_ms). Returns the hold's compute (0: none).
+// Render task, under the player_mutex, before lm_fps_on_frame.
+uint32_t lm_fx_xf_frame(uint32_t cpu_us, uint32_t lookahead_ms);
+// True while the crossfade hold is in effect.
+bool lm_fps_held(void);
 // The rate the effect runs at now (the rung, or what it achieves while lagging).
 uint32_t lm_fps_current_fps(void);
 // Per-frame overrun budget in CPU cycles for the current rung (cpu_hz / fps).

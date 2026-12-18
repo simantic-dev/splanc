@@ -158,7 +158,7 @@ STATE: \`state\` variables persist across frames — written by update(), read-o
 RATE CONTROLS — A COMMON BUG, NEVER DO IT: a uniform that sets a speed/rate/frequency must NOT multiply \`time\` inside a phase (\`fract(led.s - time * speed)\`, \`sin(time * rate)\`). \`time * speed\` rescales ALL the elapsed time, so moving the slider jumps the phase by Δspeed × time — after minutes of uptime the effect stutters wildly while the knob moves. Integrate each rate in update() as its OWN \`state\` phase, wrapped with fract so float precision stays bounded:
   state float ph;                                  // one phase per rate uniform
   void update() { ph = fract(ph + dt * speed); }   // dt = seconds since the last frame
-then use ph in shade(): \`fract(led.s - ph)\` (scrolling), \`sin(ph * 6.2832)\` (oscillator; float sin is radians), \`hsv2rgb(fract(led.dist + ph), 0.9, 1.0)\`. Constant factors go inside (\`dt * speed * 0.5\`). A non-periodic offset (scrolling noise) integrates without fract: \`drift = drift + dt * speed;\`. Fixed point: \`state fixed ph;\` + \`ph = fract(ph + fixed(dt) * fixed(speed));\`, then \`sin(fixed16(ph))\` (LUT, angle in turns). Plain \`time\` with no knob scaling it is fine (\`fract(led.s - time)\`, \`sin(time * 0.7)\`). The compiler reports rate × time as a "warning:" — fix it like an error.
+then use ph in shade(): \`fract(led.s - ph)\` (scrolling), \`sin(ph * 6.2832)\` (oscillator; float sin is radians), \`hsv2rgb(fract(led.dist + ph), 0.9, 1.0)\`. Constant factors go inside (\`dt * speed * 0.5\`). RUN INDEFINITELY: effects run for days, so keep EVERY state you advance bounded — a noise offset wraps to its period (\`ox = mod(ox + dt * speed, 8.0);\`), whole cycles that matter fold into a bounded offset (\`hueOff = fract(hueOff + n * shift);\`); a bare \`x = x + dt * rate;\` freezes after days (the compiler warns). EXACT PHASES: \`phase_step(ph, speed);\` (a statement in update(); ph a \`state float\` or \`state fixed\`) does the same integration with no rounding at all, so the phase never drifts and fixtures kept in step by align_time stay identical at any frame rate, for any speed — use it for synced/long-running phases and ALWAYS for fixed point (\`state fixed ph;\` + \`phase_step(ph, speed);\`, then \`sin(fixed16(ph))\`, LUT, angle in turns; a hand-written \`fract(ph + fixed(dt) * fixed(speed))\` drifts by turns per day). It needs firmware that runs effect format 4; if the device says it is too old, fall back to \`ph = fract(ph + dt * speed);\`. \`time\` times a literal can't jump, but raw \`time\` judders after days, so take motion from a phase (\`phase_step(ph2, 0.1);\`). On fixtures kept in step by align_time use \`phase_sync(ph, speed);\` instead: the same exact step, and a fixture that joins mid-show (reboot, late power-on) lands exactly in step with the others (needs effect format 5). The compiler reports rate × time as a "warning:" — fix it like an error.
 
 STRUCTS & ARRAYS: declare composite types with \`struct Name { float a; vec3 b; };\` (scalar/vec fields) and fixed-size arrays with \`Type name[N];\`. Arrays index with \`a[i]\` (a runtime int index is fine, one per access) and struct fields with \`.field\`. Put an array of structs in \`state\` to simulate agents/particles across frames (seed them once in \`void init()\`, then advance them in update() with a \`for\` loop). Keep totals modest — state and locals are each capped near 128 slots.
 
@@ -220,7 +220,7 @@ UNIFORMS (expose the interesting parameters so the user gets live controls — r
 
 STATE & DATA:
 - \`state T x;\` persists across frames — written in update(), read-only in shade(). Use for phases/integrators.
-- RATE KNOBS: never \`time * speed\` in a phase — moving the slider makes it jump. Integrate in update(): \`state float ph;\` + \`ph = fract(ph + dt * speed);\`, then use \`ph\` (\`fract(led.s - ph)\`, \`sin(ph * 6.2832)\`). Plain \`time\` with no knob is fine.
+- RATE KNOBS: never \`time * speed\` in a phase — moving the slider makes it jump. Integrate in update(): \`state float ph;\` + \`ph = fract(ph + dt * speed);\`, then use \`ph\` (\`fract(led.s - ph)\`, \`sin(ph * 6.2832)\`). \`phase_step(ph, speed);\` is the exact form (no drift; fixtures in step stay identical; needs effect format 4 firmware); \`phase_sync(ph, speed);\` also lands late-joining fixtures in step (format 5). Effects run for days: keep every state bounded (fract/mod), never a bare \`x = x + dt * rate;\`.
 - \`struct Name { float a; vec3 b; };\` + fixed arrays \`T name[N];\` (index \`a[i]\`, fields \`.field\`). An array of structs in \`state\` = agents/particles (seed once behind a \`state bool\`, advance in a \`for\` loop).
 - \`buffer vec3 trail;\` — a per-LED persistent buffer; index \`trail[led.idx]\`; MAY be written from shade() (feedback/trails). Always index it.
 - \`texture vec3 img(64,64);\` — read \`sample(img, led.uv)\` (bilinear, uv in 0..1), write \`paint(img, uv, color);\`.
@@ -283,3 +283,53 @@ export const OUTPUT_SCHEMA = {
   },
   required: ["script", "notes"],
 } as const;
+
+// -- the target fixture's LED groups (docs/design/led-groups.md §6) -----------------------
+
+/** One line of a fixture's group outline: a top-level group, its LED count and its
+ * children's names (`core (180 LEDs): face1..face6`). */
+export interface GroupTreeLine {
+  path: string;
+  leds: number;
+  children: string[];
+}
+
+/** Lines of the fixture block at most (the rest is summarized in one line). */
+export const FIXTURE_GROUPS_MAX_LINES = 40;
+
+/** Compact child names: a numbered run `face1, face2, … face6` reads `face1..face6`. */
+export function compactChildNames(names: readonly string[]): string {
+  const out: string[] = [];
+  for (let i = 0; i < names.length; ) {
+    const m = /^(.*?)(\d+)$/.exec(names[i]!);
+    let j = i;
+    if (m) {
+      const stem = m[1]!;
+      let k = Number(m[2]);
+      while (j + 1 < names.length && names[j + 1] === `${stem}${k + 1}`) {
+        j++;
+        k++;
+      }
+    }
+    out.push(j - i >= 2 ? `${names[i]}..${names[j]}` : names.slice(i, j + 1).join(", "));
+    i = j + 1;
+  }
+  return out.join(", ");
+}
+
+/** The prompt block naming the target fixture's groups ("" when it has none). */
+export function fixtureGroupsBlock(lines: readonly GroupTreeLine[] | undefined): string {
+  if (!lines || lines.length === 0) return "";
+  const body = lines.map((l) => `  ${l.path} (${l.leds} LEDs)${l.children.length ? `: ${compactChildNames(l.children)}` : ""}`);
+  const cap = FIXTURE_GROUPS_MAX_LINES - 1;
+  const shown = body.length > cap ? [...body.slice(0, cap - 1), `  … ${body.length - (cap - 1)} more groups`] : body;
+  return `FIXTURE GROUPS (use in_group("p"), group_index("p"), group_count("p"), group_t("p"), group_child_t("p")):\n${shown.join("\n")}`;
+}
+
+/** The effect system prompt, plus the target fixture's group block when it has groups
+ * (appended last, so the frozen prefix stays cacheable). */
+export function buildSystemPrompt(opts: { compact?: boolean; fixture?: { groups?: GroupTreeLine[] } } = {}): string {
+  const base = opts.compact ? SYSTEM_PROMPT_COMPACT : SYSTEM_PROMPT;
+  const block = fixtureGroupsBlock(opts.fixture?.groups);
+  return block ? `${base}\n\n${block}` : base;
+}

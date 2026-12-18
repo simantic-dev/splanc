@@ -38,6 +38,12 @@ Endpoints (GET or POST):
                                               server.url via CAP_SERVER_URL (cap
                                               sync), so the WKWebView loads the
                                               station app (with ?driver=/&ble=real)
+                       &web_dir=<abs dir>     phone-HITL (bundled): cap sync copies
+                                              this staged app instead of web/dist
+                                              (CAP_WEB_DIR)
+                       &driver_query=<query>  phone-HITL (bundled): hitl-driver
+                                              restores it as the page's ?query
+                                              before the app starts
 
 Named tasks:
 
@@ -101,6 +107,7 @@ import re
 import shutil
 import socket
 import subprocess
+import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -207,12 +214,62 @@ _IOS_BUILD_SH = (
     '-sdk iphonesimulator -destination "generic/platform=iOS Simulator" build'
 )
 
+# Quit an app on a device (the end of a HITL run). devicectl terminates by pid
+# only, so find the app's install location and kill the processes running from it.
+# An app that is installed but not running, or not installed, is already "quit".
+# (_fill substitutes {placeholders} in every argv token, so the script avoids them.)
+_DEVICE_TERMINATE_PY = r"""
+import json, subprocess, sys, tempfile
+dev, app = sys.argv[1], sys.argv[2]
+
+def info(*what):
+    with tempfile.NamedTemporaryFile(suffix=".json") as f:
+        subprocess.run(["xcrun", "devicectl", "device", "info", *what, "--device", dev,
+                        "-q", "-j", f.name], check=True, stdout=subprocess.DEVNULL)
+        return json.load(open(f.name))["result"]
+
+apps = info("apps", "--bundle-id", app).get("apps", [])
+if not apps:
+    print(f"[device-terminate] {app} is not installed")
+    sys.exit(0)
+root = apps[0]["url"].rstrip("/") + "/"
+pids = [p["processIdentifier"] for p in info("processes").get("runningProcesses", [])
+        if p.get("executable", "").startswith(root)]
+for pid in pids:
+    subprocess.run(["xcrun", "devicectl", "device", "process", "terminate", "--device", dev,
+                    "--pid", str(pid), "-q"], check=True)
+print(f"[device-terminate] {app}: quit {len(pids)} process(es)")
+"""
+
+# Phone-HITL, bundled app (the hitl-driver task): restore the run's ?driver=… query
+# before the app's module runs. (_fill substitutes {placeholders} in every argv
+# token, so the script avoids them.)
+_HITL_DRIVER_PY = r"""
+import json, os, re
+query = os.environ.get("CAP_HITL_QUERY", "")
+if not query:
+    print("[hitl-driver] no driver_query: app starts normally")
+    raise SystemExit(0)
+open("hitl-driver.js", "w").write(
+    "(function(){var q=" + json.dumps(query) + ";"
+    "if(location.search!=='?'+q)history.replaceState(history.state,'','/?'+q+location.hash);})();\n"
+)
+html = open("index.html").read()
+tag = '<script src="/hitl-driver.js"></script>'
+if tag not in html:
+    html, n = re.subn(r"<head([^>]*)>", lambda m: m.group(0) + tag, html, count=1)
+    if n != 1:
+        raise SystemExit("[hitl-driver] no <head> in index.html")
+    open("index.html", "w").write(html)
+print("[hitl-driver] app starts with ?" + query)
+"""
+
 # Device build (a real iPhone) — mirrors _IOS_BUILD_SH but targets the iphoneos
 # SDK and writes to a fixed -derivedDataPath so `device-install` can find the
-# signed .app. `generic/platform=iOS` builds WITHOUT the device attached (only
-# install + launch need it), which keeps this robust over a flaky Wi-Fi link;
-# `-allowProvisioningUpdates` lets automatic signing register/refresh the
-# provisioning profile — the same signing `cap run` already set up over USB.
+# signed .app. With a target UDID it builds for that iPhone and registers it (see
+# the destination block below); otherwise `generic/platform=iOS` builds WITHOUT the
+# device attached (only install + launch need it). `-allowProvisioningUpdates` lets
+# automatic signing create/refresh the provisioning profile.
 # Headless signing (bench): when a reservation injects a DEDICATED signing keychain
 # (HITL_SIGN_KEYCHAIN = its path, HITL_SIGN_KEYCHAIN_PASS = its own password — never
 # the user's login password), unlock it and put it on the user search list so
@@ -249,12 +306,25 @@ _DEVICE_BUILD_SH = (
     '-authenticationKeyID $HITL_ASC_KEY_ID -authenticationKeyIssuerID $HITL_ASC_ISSUER_ID"; '
     '  echo "[device-build] using ASC API key $HITL_ASC_KEY_ID for headless provisioning"; '
     "fi; "
+    # Destination: the target iPhone itself when the request names it by UDID ($1;
+    # the phone-HITL device lane always does), plus -allowProvisioningDeviceRegistration,
+    # so a newly attached phone registers itself in the team and the managed profile
+    # is regenerated to include it. A generic destination never registers anything:
+    # a new bench iPhone (mac-mini's iPhone 13, 2026-12-16) then got a profile without
+    # its UDID and devicectl install failed with 0xe8008012. Anything else (no target,
+    # a simulator/device name) keeps the generic destination, which builds with the
+    # device absent. $1 is an argv, never spliced into this script.
+    'DEST="generic/platform=iOS"; REG=""; '
+    'if printf "%s" "$1" | grep -Eqx "[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}|[0-9A-Fa-f]{40}"; then '
+    '  DEST="id=$1"; REG="-allowProvisioningDeviceRegistration"; '
+    "fi; "
     'if [ -e App.xcworkspace ]; then C="-workspace App.xcworkspace"; '
     'else C="-project App.xcodeproj"; fi; '
-    'echo "[device-build] xcodebuild $C -scheme {scheme} -configuration {configuration} -sdk iphoneos $TEAM_ARG"; '
+    'echo "[device-build] xcodebuild $C -scheme {scheme} -configuration {configuration} '
+    '-sdk iphoneos -destination $DEST $REG $TEAM_ARG"; '
     "xcodebuild $C -scheme {scheme} -configuration {configuration} "
-    '-sdk iphoneos -destination "generic/platform=iOS" '
-    "-derivedDataPath build -allowProvisioningUpdates $ASC_ARGS $TEAM_ARG build"
+    '-sdk iphoneos -destination "$DEST" '
+    "-derivedDataPath build -allowProvisioningUpdates $REG $ASC_ARGS $TEAM_ARG build"
 )
 
 # --------------------------------------------------------------------------- #
@@ -563,6 +633,18 @@ def _tasks() -> dict:
             "cwd": ".",
             "desc": "cap sync ios — copy web/dist + resolve plugins (SPM in Cap 8)",
         },
+        "hitl-driver": {
+            # Phone-HITL, bundled app: after cap-sync, make the app start in driver
+            # mode. The app reads `?driver=…` from location.search, which a bundled
+            # load (capacitor://localhost/) never has, so a tiny classic script that
+            # runs before the app's module restores the query with replaceState (no
+            # navigation). A later normal cap-sync recopies public/ and drops it.
+            # No-op without driver_query.
+            "argv": ["python3", "-c", _HITL_DRIVER_PY],
+            "cwd": "web/ios/App/App/public",
+            "needs_ios": True,
+            "desc": "phone-HITL: start the bundled app with ?<driver_query> (after cap-sync)",
+        },
         "pod-install": {
             "argv": ["pod", "install"],
             "cwd": "web/ios/App",
@@ -589,10 +671,13 @@ def _tasks() -> dict:
         # which reaches a device over USB *or* Wi-Fi — unlike `cap run`/native-run
         # (ios-run), whose device discovery can't see network-connected devices.
         "device-build": {
-            "argv": ["bash", "-c", _DEVICE_BUILD_SH],
+            # {target} rides as $1 (see _DEVICE_BUILD_SH): a UDID builds for that
+            # iPhone and registers it with the team if it is new.
+            "argv": ["bash", "-c", _DEVICE_BUILD_SH, "device-build", "{target}"],
             "cwd": "web/ios/App",
             "needs_ios": True,
-            "desc": "xcodebuild a signed device .app (iphoneos SDK) for wireless deploy",
+            "desc": "xcodebuild a signed device .app (iphoneos SDK); &target=<UDID> builds "
+            "for that iPhone and registers it if new",
         },
         "device-install": {
             # Product path matches device-build's -derivedDataPath (relative to cwd).
@@ -624,6 +709,14 @@ def _tasks() -> dict:
             ],
             "cwd": ".",
             "desc": "launch {bundle} on {target} over USB/Wi-Fi (devicectl; no console)",
+        },
+        "device-terminate": {
+            # The end of a HITL run: quit the app so it lets go of the device under
+            # test (a player serves ONE wss session, so a leftover app blocks the
+            # next run's phone).
+            "argv": ["python3", "-c", _DEVICE_TERMINATE_PY, "{target}", "{bundle}"],
+            "cwd": ".",
+            "desc": "quit {bundle} on {target} (devicectl), if it is running",
         },
         # --- TestFlight distribution (tf-*): archive → export .ipa → upload. --- #
         "tf-build-number": {
@@ -693,6 +786,27 @@ def _tasks() -> dict:
             "desc": "list bootable simulator devices",
         },
     }
+
+
+# One build at a time per checkout. A Mac bench serves several iPhone units
+# (mac-mini: ios-phone + ios-phone-2; hitl-rig-mac-2: ios-16e + ios-15) from ONE
+# build server and ONE workspace, and each unit's run is a chained
+# cap-sync,hitl-driver,device-build,device-install,device-launch. Two runs at once
+# would overwrite each other's web payload, driver query and signed .app (same
+# web/ios/App/App/public and -derivedDataPath build), so a phone could be handed
+# the other run's app. Tasks that touch the workspace take this lock; the run
+# holds it until its first task that doesn't (device-launch etc.), so a second
+# phone's build waits for the first one's install, not for its whole journey.
+_WORKSPACE_LOCK = threading.Lock()
+# Tasks that only talk to a device or list things: no workspace files involved.
+# device-log streams until the client disconnects, so it must never hold the lock.
+_LOCK_FREE_TASKS = frozenset(
+    {"doctor", "device-launch", "device-log", "device-terminate", "list-devices", "list-sims"}
+)
+
+
+def _needs_workspace_lock(name: str) -> bool:
+    return name not in _LOCK_FREE_TASKS
 
 
 # Convenience chains — each expands to a stop-on-failure sequence of tasks above.
@@ -766,6 +880,11 @@ _PARAM_DEFAULT = {
 # instead of the bundle). Validated to a plain http(s) URL shape (defence in depth;
 # it only ever becomes an environment value, never a shell token).
 _SERVER_URL_RE = re.compile(r"^https?://[^\s'\"]{1,300}$")
+# Bundled phone-HITL: a staged app dir (cap sync's webDir, via CAP_WEB_DIR) and the
+# query hitl-driver restores (CAP_HITL_QUERY). Env only, never argv; the query is
+# also JSON-encoded where it lands in the page.
+_WEB_DIR_RE = re.compile(r"^/[A-Za-z0-9._/-]{1,250}$")
+_DRIVER_QUERY_RE = re.compile(r"^[A-Za-z0-9=&:/._%+-]{1,400}$")
 
 
 def _params(q: dict) -> dict:
@@ -974,6 +1093,18 @@ class Handler(BaseHTTPRequestHandler):
             if not _SERVER_URL_RE.match(server_url):
                 raise ValueError(f"invalid server_url: {server_url!r}")
             env_over["CAP_SERVER_URL"] = server_url
+        web_dir = q.get("web_dir", [None])[0]
+        if web_dir is not None:
+            if not _WEB_DIR_RE.match(web_dir) or ".." in web_dir.split("/"):
+                raise ValueError(f"invalid web_dir: {web_dir!r}")
+            if not os.path.isfile(os.path.join(web_dir, "index.html")):
+                raise ValueError(f"web_dir has no index.html: {web_dir!r}")
+            env_over["CAP_WEB_DIR"] = web_dir
+        driver_query = q.get("driver_query", [None])[0]
+        if driver_query is not None:
+            if not _DRIVER_QUERY_RE.match(driver_query):
+                raise ValueError(f"invalid driver_query: {driver_query!r}")
+            env_over["CAP_HITL_QUERY"] = driver_query
         # Device builds default to Release, simulator builds stay Debug.
         # Swift compiled -Onone is 10-100x slower, and the native capture path's
         # per-pixel reduction runs 30x/s on real hardware — a Debug device build
@@ -1000,15 +1131,29 @@ class Handler(BaseHTTPRequestHandler):
                 f"[ios-build] CAP_SERVER_URL={env_over['CAP_SERVER_URL']} "
                 "(cap sync bakes this as Capacitor server.url)\n\n"
             )
-        for name in seq:
-            if name == "doctor":
-                self._write(doctor_report() + "\n")
-                continue
-            rc = self._run_one(name, tasks[name], params, env_over)
-            if rc != 0:
-                self._write(f"\n[ios-build] task {name!r} failed (exit {rc}); stopping.\n")
-                return
-        self._write("\n[ios-build] all tasks OK.\n")
+        held = False
+        try:
+            for name in seq:
+                if _needs_workspace_lock(name):
+                    if not held:
+                        if not _WORKSPACE_LOCK.acquire(blocking=False):
+                            self._write("[ios-build] another run is using the workspace; waiting\n")
+                            _WORKSPACE_LOCK.acquire()
+                        held = True
+                elif held:
+                    _WORKSPACE_LOCK.release()
+                    held = False
+                if name == "doctor":
+                    self._write(doctor_report() + "\n")
+                    continue
+                rc = self._run_one(name, tasks[name], params, env_over)
+                if rc != 0:
+                    self._write(f"\n[ios-build] task {name!r} failed (exit {rc}); stopping.\n")
+                    return
+            self._write("\n[ios-build] all tasks OK.\n")
+        finally:
+            if held:
+                _WORKSPACE_LOCK.release()
 
     def _run_one(self, name: str, task: dict, params: dict, env_over: dict | None = None) -> int:
         cwd = str(Path(CFG["workspace"]) / task.get("cwd", "."))

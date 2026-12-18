@@ -32,6 +32,7 @@ import {
   type CostTable,
   type DecodedOp,
 } from "./costModel";
+import { fxbHeaderLen } from "../net/fxbTextures";
 
 export interface PerfFinding {
   /** Stable rule id (mirrors analyze.py's rule names). */
@@ -148,7 +149,7 @@ function decodeProgram(fxb: Uint8Array): Prog | null {
   const manifestLen = fxb[8]! | (fxb[9]! << 8);
   const nConsts = fxb[10]! | (fxb[11]! << 8);
   const codeLen = fxb[12]! | (fxb[13]! << 8);
-  let t = 18 + manifestLen + nConsts * 4 + codeLen;
+  let t = fxbHeaderLen(fxb) + manifestLen + nConsts * 4 + codeLen;
   if (flags & 0x01) {
     const n = fxb[t] ?? 0;
     for (let i = 0; i < n; i++) widths.push(Math.max(1, fxb[t + 1 + i * 7 + 1] ?? 1));
@@ -176,6 +177,21 @@ function effect(o: DecodedOp, p: Prog): [number, number] {
     case "StoreState":
     case "StoreLocal":
       return [a(1), 0];
+    // Wide slots (format 3): u16 slot, then n.
+    case "LoadUniformW":
+    case "LoadStateW":
+      return [0, a(2)];
+    case "StoreStateW":
+      return [a(2), 0];
+    case "LoadStateIdxW":
+      return [1, a(4)];
+    case "StoreStateIdxW":
+      return [a(4) + 1, 0];
+    case "PhaseStep": // pops speed + dt, writes state
+    case "PhaseSync": // likewise (D-684)
+      return [2, 0];
+    case "CallImport": // a group query's value (docs/design/led-groups.md)
+      return [0, 1];
     case "TeeLocal":
       return [a(1), a(1)];
     case "FillLocal":
@@ -368,6 +384,8 @@ class Variance {
         }
         case "LoadUniform":
         case "LoadState":
+        case "LoadUniformW":
+        case "LoadStateW":
           out = new Array<V>(pushes).fill(F);
           break;
         case "LoadLocal":
@@ -397,6 +415,7 @@ class Variance {
           break;
         }
         case "LoadStateIdx":
+        case "LoadStateIdxW":
           out = new Array<V>(pushes).fill(join(F, joinAll(args)));
           break;
         case "LoadCtx":
