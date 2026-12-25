@@ -12,7 +12,9 @@ use std::fmt::Write as _;
 
 // Bytecode optimizer (FUG-125): decode → peephole/local/CFG passes → re-encode,
 // run over the emitted code just before it is serialized in `finish`.
+pub mod groups;
 pub mod lang;
+pub mod link;
 mod lint;
 mod memo;
 mod opt;
@@ -234,7 +236,7 @@ pub const MAT_DEFAULT_RANGE: f32 = 1000.0;
 pub struct UniformInfo {
     pub name: String,
     pub ty: Ty,
-    pub slot: u8,
+    pub slot: u16,
     pub ui: UiKind,
     pub default: Vec<f32>,
     /// What the control means, from the uniform's `//` comment (the line(s) right
@@ -258,7 +260,7 @@ pub struct UniformInfo {
 /// effect is stamped with the OLDEST format that describes it
 /// ([`fxb_format_for`]), so an effect without new widgets still loads on old
 /// firmware and only one that uses them asks for a firmware update.
-pub const FXB_FORMAT_VERSION: u8 = FXB_FORMAT_V2;
+pub const FXB_FORMAT_VERSION: u8 = FXB_FORMAT_LINK;
 /// The original format: the bytecode and manifest every firmware runs.
 pub const FXB_FORMAT_V1: u8 = 1;
 /// Format 1 plus the D-541 widget kinds in the manifest (`vector`,
@@ -266,6 +268,84 @@ pub const FXB_FORMAT_V1: u8 = 1;
 /// unchanged; the bump only tells old firmware to refuse an effect whose
 /// controls it would mishandle.
 pub const FXB_FORMAT_V2: u8 = 2;
+/// Format 2 plus the wide-slot opcodes and a header with u16 state / uniform
+/// counts (fx_vm::FORMAT_WIDE): stamped only on an effect with more than 255
+/// state or uniform slots, which only a player with [`Limits::WIDE`] runs.
+pub const FXB_FORMAT_WIDE: u8 = 3;
+/// Format 3's header plus the `PhaseStep` opcode (D-678, fx_vm::FORMAT_PHASE):
+/// stamped only on an effect that calls `phase_step()`, so firmware without the
+/// opcode refuses it up front instead of faulting on it.
+pub const FXB_FORMAT_PHASE: u8 = 4;
+/// Format 4 plus the `PhaseSync` opcode (D-684, fx_vm::FORMAT_SYNC): stamped
+/// only on an effect that calls `phase_sync()`.
+pub const FXB_FORMAT_SYNC: u8 = 5;
+/// Format 5 plus the extension block, its IMPORTS table and the `CallImport`
+/// opcode (LED groups, fx_vm::FORMAT_LINK): stamped only on a core with at least
+/// one import (`in_group()` & co.). Header: the wide header, then `ext_len`
+/// (u16) and the extension block (TLVs) before the manifest.
+pub const FXB_FORMAT_LINK: u8 = 6;
+/// The IMPORTS extension's TLV tag (fx_vm::link::TAG_IMPORTS).
+pub const EXT_TAG_IMPORTS: u8 = 0x01;
+/// Most imports one core may declare (fx_vm::link::MAX_IMPORTS).
+pub const MAX_IMPORTS: usize = 32;
+/// Import classes (fx_vm::link::class).
+pub const IMPORT_LED_CONST: u8 = 0;
+pub const IMPORT_FIXTURE_CONST: u8 = 1;
+/// Import return kinds (fx_vm::link::ret).
+pub const IMPORT_RET_BOOL: u8 = 0;
+pub const IMPORT_RET_INT: u8 = 1;
+pub const IMPORT_RET_UNIT: u8 = 2;
+
+/// One import of a core (`Compiled::imports`): slot `slot` is `func(path)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportInfo {
+    pub slot: u8,
+    /// "in_group", "group_index", "group_count", "group_t" or "group_child_t".
+    pub func: String,
+    pub path: String,
+    pub class: u8,
+    pub ret: u8,
+}
+
+impl ImportInfo {
+    /// The IMPORTS symbol: `"<func>:<path>"`.
+    pub fn sym(&self) -> String {
+        format!("{}:{}", self.func, self.path)
+    }
+    /// The raw default (BOOL 0, INT -1 for group_index else 0, UNIT q 0).
+    pub fn default_raw(&self) -> i32 {
+        group_default(&self.func)
+    }
+}
+
+/// The group built-ins: (name, class, ret, default).
+pub const GROUP_FUNCS: &[(&str, u8, u8, i32)] = &[
+    ("in_group", IMPORT_LED_CONST, IMPORT_RET_BOOL, 0),
+    ("group_index", IMPORT_LED_CONST, IMPORT_RET_INT, -1),
+    ("group_count", IMPORT_FIXTURE_CONST, IMPORT_RET_INT, 0),
+    ("group_t", IMPORT_LED_CONST, IMPORT_RET_UNIT, 0),
+    ("group_child_t", IMPORT_LED_CONST, IMPORT_RET_UNIT, 0),
+];
+
+/// The default raw value of group function `func` (0 for an unknown one).
+pub fn group_default(func: &str) -> i32 {
+    GROUP_FUNCS.iter().find(|g| g.0 == func).map_or(0, |g| g.3)
+}
+
+/// The IMPORTS TLV value for `imports` (n, then per entry class, ret, default
+/// i32 LE, sym_len, sym).
+pub fn imports_value(imports: &[ImportInfo]) -> Vec<u8> {
+    let mut v = vec![imports.len() as u8];
+    for i in imports {
+        let sym = i.sym();
+        v.push(i.class);
+        v.push(i.ret);
+        v.extend_from_slice(&i.default_raw().to_le_bytes());
+        v.push(sym.len() as u8);
+        v.extend_from_slice(sym.as_bytes());
+    }
+    v
+}
 
 /// The `.fxb` format an effect with these uniforms is stamped with: the
 /// newest format any of its controls needs (format 1 when none is new).
@@ -292,7 +372,7 @@ pub struct Diagnostic {
 pub struct ExportInfo {
     pub name: String,
     pub ty: Ty,
-    pub slot: u8,
+    pub slot: u16,
     pub unit: String,
 }
 
@@ -314,7 +394,8 @@ pub struct Compiled {
     /// Non-fatal warnings, each `msg` prefixed "warning: ". Two kinds, told
     /// apart by the message prefix (see [`PERF_WARNING_PREFIX`]):
     /// - correctness lints (`lint.rs`), e.g. a rate uniform multiplying `time`
-    ///   inside a phase — fix these;
+    ///   inside a phase, or a `state` update() grows without bound (it stalls
+    ///   after days of uptime) — fix these;
     /// - perf warnings ("warning: perf: ..."): places where the source asks for
     ///   soft-float the author almost certainly didn't mean (a float literal
     ///   promoting fixed maths, `pow(x, 2.0)`, ...). Per-LED code only (shade()
@@ -325,6 +406,9 @@ pub struct Compiled {
     /// state / locals slots — the FX debugger's symbol table (docs/design/
     /// fx-debugger.md), to name the slots a device snapshot reports.
     pub symbols: Vec<DebugSym>,
+    /// The core's imports (LED group queries), by slot; empty for most effects.
+    /// Non-empty means a format-6 core that a per-fixture group module links.
+    pub imports: Vec<ImportInfo>,
 }
 
 /// One named VM slot range (see [`Compiled::symbols`]).
@@ -335,7 +419,7 @@ pub struct DebugSym {
     pub kind: &'static str,
     /// The function a local / param belongs to ("" for state).
     pub func: String,
-    pub slot: u8,
+    pub slot: u16,
     pub width: u8,
 }
 
@@ -362,11 +446,36 @@ pub struct CompileOptions {
     /// The variance pass (per-frame hoisting + per-LED memoization); only runs
     /// with `optimize`. `None` disables it (the `--no-memo` A/B leg).
     pub memo: Option<MemoConfig>,
+    /// The target player's state / uniform slot arrays. Defaults to the C6's.
+    pub limits: Limits,
 }
 
 impl Default for CompileOptions {
     fn default() -> Self {
-        CompileOptions { optimize: true, memo: Some(MemoConfig::default()) }
+        CompileOptions { optimize: true, memo: Some(MemoConfig::default()), limits: Limits::default() }
+    }
+}
+
+/// The slot arrays of the VM an effect is compiled for (fx_vm::MAX_STATE /
+/// MAX_UNIFORM_SLOTS of that build). A program that needs more is a compile
+/// error naming the limit; one with more than 255 of either is stamped `.fxb`
+/// format 3 ([`FXB_FORMAT_WIDE`]) and uses the wide-slot opcodes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    pub state_slots: usize,
+    pub uniform_slots: usize,
+}
+
+impl Limits {
+    /// The ESP32-C6 player (and every player before format 3).
+    pub const C6: Limits = Limits { state_slots: 128, uniform_slots: 128 };
+    /// The P4, the host player and the web preview (fx_vm built with `fx_wide`).
+    pub const WIDE: Limits = Limits { state_slots: 512, uniform_slots: 512 };
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits::C6
     }
 }
 
@@ -558,7 +667,7 @@ enum SymKind {
 #[derive(Clone, Copy)]
 struct Sym {
     kind: SymKind,
-    slot: u8,
+    slot: u16,
     ty: Ty,
 }
 
@@ -576,7 +685,7 @@ struct FuncInfo {
 #[derive(Clone, Copy)]
 struct Place {
     kind: SymKind,
-    base: u8,
+    base: u16,
     off: u8,
     dynamic: bool,
     stride: u8,
@@ -609,12 +718,12 @@ pub struct Compiler {
     /// was one), set by `call_args` — feeds the mixed fixed/float warning.
     call_lits: Vec<Option<f32>>,
     uniforms: Vec<UniformInfo>,
-    n_uniform_slots: u8,
-    n_state: u8,
+    n_uniform_slots: u16,
+    n_state: u16,
     n_locals: u8,
     // `shared state` declarations (slot, width): the .fxb's shared-state footer
     // (FLAG_SHARED_STATE).
-    shared_state: Vec<(u8, u8)>,
+    shared_state: Vec<(u16, u8)>,
     // FX debugger symbol table (cur_fn above names each entry's function).
     dbg_syms: Vec<DebugSym>,
     // const pool (raw 32-bit words: f32 bits, or i32/Q16.16 bit patterns)
@@ -645,12 +754,25 @@ pub struct Compiler {
     exports: Vec<ExportInfo>,
     /// `uniform trigger` name -> the hidden state slot holding the count
     /// `fired()` last saw.
-    trigger_last: HashMap<String, u8>,
+    trigger_last: HashMap<String, u16>,
+    // D-678: the hidden state slot each `phase_step()`ed state variable carries
+    // (the low bits of its exact Q0.32 phase), by variable name.
+    phase_hidden: HashMap<String, u16>,
+    // Set once the program emits a PhaseStep: the `.fxb` is stamped format 4.
+    uses_phase_step: bool,
+    // D-684: the second hidden slot (the clock's last tick count) of each
+    // `phase_sync()`ed state variable, and whether the program emits a
+    // PhaseSync (format 5).
+    phase_last: HashMap<String, u16>,
+    uses_phase_sync: bool,
+    /// LED group queries (`in_group("tips")` & co.), interned by symbol in
+    /// order of first use: the core's IMPORTS table (format 6).
+    imports: Vec<ImportInfo>,
     poll_entry: u16,
     /// `state T x = expr;` initialisers (D-500), in declaration order: the
     /// slot, type, token index of `expr` and the state's name. Compiled into
     /// the init block (see [`Compiler::emit_init_block`]).
-    state_inits: Vec<(u8, Ty, usize, String)>,
+    state_inits: Vec<(u16, Ty, usize, String)>,
     /// `void init() { ... }` (D-500): the token index of its `{`. Its body is
     /// compiled into the init block after the program's other declarations.
     init_body: Option<usize>,
@@ -673,6 +795,8 @@ pub struct Compiler {
     /// column. Live only inside one lowering sequence (which contains no calls
     /// and no nested lowering), so one region per function is reused by all.
     mat_scratch: Option<(u8, u8)>,
+    /// The target VM's slot arrays ([`CompileOptions::limits`]).
+    limits: Limits,
 }
 
 /// A just-emitted numeric literal, for the constant-cast fold (FUG-122).
@@ -770,7 +894,9 @@ pub fn compile_with(src: &str, opts: &CompileOptions) -> Result<Compiled, Vec<Di
             Err(d) => return Err(vec![d]),
         }
     }
-    let mut c = Compiler::new(toks, std::mem::take(&mut lx.comments), optimize, opts.memo.clone());
+    let memo = opts.memo.clone().map(|m| MemoConfig { state_cap: opts.limits.state_slots, ..m });
+    let mut c = Compiler::new(toks, std::mem::take(&mut lx.comments), optimize, memo);
+    c.limits = opts.limits;
     match c.program() {
         Ok(()) => Ok(c.finish()),
         Err(d) => Err(vec![d]),
@@ -778,12 +904,10 @@ pub fn compile_with(src: &str, opts: &CompileOptions) -> Result<Compiled, Vec<Di
 }
 
 const NO_ENTRY: u16 = 0xFFFF;
-// Mirror the VM's slot-array sizes (fx_vm::MAX_STATE / MAX_LOCALS) so the
-// compiler rejects programs that would overflow them at runtime.
-const MAX_STATE: usize = 128;
+// Mirror the VM's local-array size (fx_vm::MAX_LOCALS) so the compiler rejects
+// programs that would overflow it at runtime. State and uniform slots depend on
+// the target ([`Limits`]).
 const MAX_LOCALS: usize = 128;
-/// fx_vm::MAX_UNIFORM_SLOTS: a uniform past it would never be written.
-const MAX_UNIFORM_SLOTS: usize = 128;
 
 /// A column-major n×n identity (a matrix uniform's default).
 fn mat_identity(n: u8) -> Vec<f32> {
@@ -847,6 +971,11 @@ impl Compiler {
             uses_room: false,
             exports: Vec::new(),
             trigger_last: HashMap::new(),
+            phase_hidden: HashMap::new(),
+            uses_phase_step: false,
+            phase_last: HashMap::new(),
+            uses_phase_sync: false,
+            imports: Vec::new(),
             poll_entry: NO_ENTRY,
             state_inits: Vec::new(),
             init_body: None,
@@ -857,6 +986,7 @@ impl Compiler {
             memo,
             lint: lint::Lint::default(),
             mat_scratch: None,
+            limits: Limits::default(),
         }
     }
 
@@ -980,16 +1110,57 @@ impl Compiler {
         Ok(Ty::Array(idx))
     }
 
-    /// Allocate `w` contiguous `state` slots, erroring if that overflows the VM's
-    /// state array (MAX_STATE).
-    fn alloc_state(&mut self, w: u8) -> Result<u8, Diagnostic> {
+    /// Allocate `w` contiguous `state` slots, erroring if that overflows the
+    /// target VM's state array ([`Limits::state_slots`]).
+    fn alloc_state(&mut self, w: u8) -> Result<u16, Diagnostic> {
         let slot = self.n_state;
         let end = slot as usize + w as usize;
-        if end > MAX_STATE {
-            return self.err("too many state variables (over the state slot budget)");
+        let cap = self.limits.state_slots;
+        if end > cap {
+            return self.err(format!("too many state variables (over the target's {cap} state slots)"));
         }
-        self.n_state = end as u8;
+        self.n_state = end as u16;
         Ok(slot)
+    }
+
+    /// Emit a whole-range slot op (`LoadUniform` / `LoadState` / `StoreState` /
+    /// `LoadLocal` / `StoreLocal`): the narrow form for a slot up to 255, else
+    /// its wide (format 3) twin with a u16 slot. Locals are always narrow.
+    fn emit_slot_op(&mut self, narrow: u8, slot: u16, n: u8) {
+        use fx_vm_op::*;
+        if slot <= u8::MAX as u16 {
+            self.emit(narrow);
+            self.emit(slot as u8);
+        } else {
+            self.emit(match narrow {
+                LOAD_UNIFORM => LOAD_UNIFORM_W,
+                LOAD_STATE => LOAD_STATE_W,
+                STORE_STATE => STORE_STATE_W,
+                _ => unreachable!("local slots are under 256"),
+            });
+            self.emit_u16(slot);
+        }
+        self.emit(n);
+    }
+
+    /// Emit an indexed state / local access, wide when the base is past 255.
+    fn emit_idx_op(&mut self, narrow: u8, p: &Place) {
+        use fx_vm_op::*;
+        if p.base <= u8::MAX as u16 {
+            self.emit(narrow);
+            self.emit(p.base as u8);
+        } else {
+            self.emit(match narrow {
+                LOAD_STATE_IDX => LOAD_STATE_IDX_W,
+                STORE_STATE_IDX => STORE_STATE_IDX_W,
+                _ => unreachable!("local slots are under 256"),
+            });
+            self.emit_u16(p.base);
+        }
+        self.emit(p.stride);
+        self.emit(p.off);
+        self.emit(p.width);
+        self.emit(p.count);
     }
 
     /// Allocate `w` contiguous `local` slots, erroring on overflow (MAX_LOCALS).
@@ -1004,7 +1175,7 @@ impl Compiler {
     }
 
     /// Record a named slot range for the FX debugger's symbol table.
-    fn note_sym(&mut self, kind: &'static str, name: &str, slot: u8, width: u8) {
+    fn note_sym(&mut self, kind: &'static str, name: &str, slot: u16, width: u8) {
         let func = if kind == "state" {
             String::new()
         } else {
@@ -1060,6 +1231,9 @@ impl Compiler {
         }
         if is_driver && self.update_entry != NO_ENTRY {
             return self.err("a driver has no update(); do the work in poll()");
+        }
+        if is_driver && !self.imports.is_empty() {
+            return self.err("group queries are not available in drivers");
         }
         if is_driver && !self.uniforms.is_empty() {
             return self.err("a driver takes no uniforms (publish values with `export`)");
@@ -1161,10 +1335,11 @@ impl Compiler {
         let end_line = self.lx_toks[self.p.saturating_sub(1)].1;
         let doc = self.uniform_doc(first_line, end_line);
         let slot = self.n_uniform_slots;
-        if slot as usize + ty.width() as usize > MAX_UNIFORM_SLOTS {
-            return self.err(format!("too many uniforms (over the VM's {MAX_UNIFORM_SLOTS} uniform slots)"));
+        let cap = self.limits.uniform_slots;
+        if slot as usize + ty.width() as usize > cap {
+            return self.err(format!("too many uniforms (over the target's {cap} uniform slots)"));
         }
-        self.n_uniform_slots += ty.width();
+        self.n_uniform_slots += ty.width() as u16;
         self.syms.insert(
             name.clone(),
             Sym { kind: SymKind::Uniform, slot, ty },
@@ -1188,8 +1363,9 @@ impl Compiler {
         let end_line = self.lx_toks[self.p.saturating_sub(1)].1;
         let doc = self.uniform_doc(first_line, end_line);
         let slot = self.n_uniform_slots;
-        if slot as usize + 1 > MAX_UNIFORM_SLOTS {
-            return self.err(format!("too many uniforms (over the VM's {MAX_UNIFORM_SLOTS} uniform slots)"));
+        let cap = self.limits.uniform_slots;
+        if slot as usize + 1 > cap {
+            return self.err(format!("too many uniforms (over the target's {cap} uniform slots)"));
         }
         self.n_uniform_slots += 1;
         let last = self.alloc_state(1)?;
@@ -1223,35 +1399,128 @@ impl Compiler {
             };
             let slot = self.syms[&arg].slot;
             // count != last  ->  bool;  then last = count.
-            self.emit(LOAD_UNIFORM);
-            self.emit(slot);
-            self.emit(1);
-            self.emit(LOAD_STATE);
-            self.emit(last);
-            self.emit(1);
+            self.emit_slot_op(LOAD_UNIFORM, slot, 1);
+            self.emit_slot_op(LOAD_STATE, last, 1);
             self.emit(CMP);
             self.emit(5);
-            self.emit(LOAD_UNIFORM);
-            self.emit(slot);
-            self.emit(1);
-            self.emit(STORE_STATE);
-            self.emit(last);
-            self.emit(1);
+            self.emit_slot_op(LOAD_UNIFORM, slot, 1);
+            self.emit_slot_op(STORE_STATE, last, 1);
             return Ok(Ty::Bool);
         }
         let Some(e) = self.exports.iter().find(|e| e.name == arg && e.unit == "trigger") else {
             return self.err(format!("fire() needs an `export trigger`; '{arg}' is not one"));
         };
         let slot = e.slot;
-        self.emit(LOAD_STATE);
-        self.emit(slot);
-        self.emit(1);
+        self.emit_slot_op(LOAD_STATE, slot, 1);
         self.push_const(1.0f32.to_bits());
         self.emit(ADD);
         self.emit(1);
-        self.emit(STORE_STATE);
-        self.emit(slot);
-        self.emit(1);
+        self.emit_slot_op(STORE_STATE, slot, 1);
+        Ok(Ty::Void)
+    }
+
+    /// `phase_step(ph, speed);` (D-678): advance the scalar state phase `ph` by
+    /// `dt * speed` turns, wrapped to [0, 1), EXACTLY. `speed` (turns per second)
+    /// is quantized once to Q16.16; after that nothing rounds: the phase is a
+    /// Q0.32 fraction of a turn whose top bits are `ph` and whose low bits ride
+    /// in a hidden state slot, stepped by the wrapping product `dt_fix *
+    /// speed_fix` (fx_vm::phase_step). On the shared time base `dt_fix` is whole
+    /// ticks that telescope, so the phase is `speed * shared time` to the bit, at
+    /// any frame rate and for any uptime. `ph` stays a plain `float`/`fixed`
+    /// state the effect reads (and may reset) as usual.
+    ///
+    /// Emits: <speed as Q16.16> ; LoadCtxFix dt ; PhaseStep frac, slot, hidden.
+    ///
+    /// `sync` = `phase_sync(ph, speed);` (D-684): the same step while the
+    /// effect clock runs on (`Frame::ticks` continues by `dt`), and a re-seed to
+    /// `speed * ticks` (the shared elapsed time) whenever it doesn't, so a
+    /// fixture that joins mid-show lands exactly on the phase of the ones that
+    /// ran all along. A second hidden slot keeps the last tick count.
+    ///
+    /// Emits: <speed as Q16.16> ; LoadCtxFix dt ; PhaseSync frac, slot, hidden, last.
+    fn phase_step_call(&mut self, sync: bool) -> Result<Ty, Diagnostic> {
+        use fx_vm_op::*;
+        let fname = if sync { "phase_sync" } else { "phase_step" };
+        if self.in_per_led_code() {
+            return self.err(format!("{fname}() is only valid in update() / init(): it advances a state phase once per frame"));
+        }
+        let usage = format!("{fname}(ph, speed) needs a scalar `state float` / `state fixed` (or fixed16/fixed8) variable name, then the speed in turns per second");
+        let arg = match self.cur().clone() {
+            Tok::Ident(id) => id,
+            _ => return self.err(usage),
+        };
+        let Some(sym) = self.syms.get(&arg).cloned() else {
+            return self.err(format!("{fname}(): unknown variable '{arg}'"));
+        };
+        if !matches!(sym.kind, SymKind::State) {
+            return self.err(format!("{fname}(): '{arg}' is not a `state` variable. {usage}"));
+        }
+        let frac = match sym.ty {
+            Ty::Float => fx_vm_phase_f32(),
+            Ty::Fixed => 16,
+            Ty::Fixed16 => 14,
+            Ty::Fixed8 => 6,
+            _ => return self.err(format!("{fname}(): '{arg}' must be a scalar float or fixed state. {usage}")),
+        };
+        self.advance();
+        if *self.cur() != Tok::Sym(',') {
+            return self.err(format!("{fname}(): pass the state variable itself, then a comma and the speed. {usage}"));
+        }
+        self.advance();
+        let st = self.expr()?;
+        if !st.is_scalar() || st == Ty::Bool {
+            return self.err(format!("{fname}(): the speed must be a number (turns per second)"));
+        }
+        self.coerce(st, Ty::Fixed)?;
+        self.expect_sym(')')?;
+        let hidden = match self.phase_hidden.get(&arg) {
+            Some(&h) => h,
+            None => {
+                let h = self.alloc_state(1)?;
+                // A shared phase hands its low bits over too (when they fit the
+                // footer's u8 slots; else the rejoin just takes `ph` itself).
+                if self.shared_state.iter().any(|&(s, w)| s == sym.slot && w == 1) && h <= u8::MAX as u16 {
+                    self.shared_state.push((h, 1));
+                }
+                self.phase_hidden.insert(arg.clone(), h);
+                h
+            }
+        };
+        // dt as whole Q16.16 ticks: the frame mirror, not the per-LED cache (so
+        // no FLAG_USES_CTXFIX: the host fills `dt_fix` every frame regardless).
+        self.emit(LOAD_CTX_FIX);
+        self.emit(fx_ctx::DT);
+        self.emit(0);
+        self.emit(16);
+        if sync {
+            // The clock's last tick count: per fixture, never shared (a mesh
+            // rejoin hands over the phase; this fixture's clock decides whether
+            // it ran on).
+            let last = match self.phase_last.get(&arg) {
+                Some(&l) => l,
+                None => {
+                    let l = self.alloc_state(1)?;
+                    self.phase_last.insert(arg.clone(), l);
+                    l
+                }
+            };
+            self.emit(PHASE_SYNC);
+            self.emit(frac);
+            self.emit_u16(sym.slot);
+            self.emit_u16(hidden);
+            self.emit_u16(last);
+            self.uses_phase_sync = true;
+        } else {
+            self.emit(PHASE_STEP);
+            self.emit(frac);
+            self.emit_u16(sym.slot);
+            self.emit_u16(hidden);
+            self.uses_phase_step = true;
+        }
+        // The phase is bounded and integrated: whatever fed the speed, it is no
+        // longer a rate-times-time product (lint).
+        self.lint.vars.insert(arg, lint::Taint::default());
+        self.lint.taint = lint::Taint::default();
         Ok(Ty::Void)
     }
 
@@ -1603,6 +1872,9 @@ impl Compiler {
         let w = self.ty_width(ty);
         let slot = self.alloc_state(w)?;
         if shared {
+            if slot as usize + w as usize > u8::MAX as usize {
+                return self.err("shared state must sit in the first 255 state slots: declare it before other state");
+            }
             self.shared_state.push((slot, w));
         }
         self.note_sym("state", &name, slot, w);
@@ -1698,9 +1970,7 @@ impl Compiler {
         self.mat_scratch = None;
         let done = self.alloc_state(1)?;
         let entry = self.code.len() as u16;
-        self.emit(LOAD_STATE);
-        self.emit(done);
-        self.emit(1);
+        self.emit_slot_op(LOAD_STATE, done, 1);
         self.emit(BR_FALSE);
         let patch_init = self.code.len();
         self.emit_u16(0);
@@ -1709,9 +1979,7 @@ impl Compiler {
         self.code[patch_init..patch_init + 2].copy_from_slice(&rel.to_le_bytes());
         // I: done = 1 (the lazy path), then S.
         self.push_const(1.0f32.to_bits());
-        self.emit(STORE_STATE);
-        self.emit(done);
-        self.emit(1);
+        self.emit_slot_op(STORE_STATE, done, 1);
         for (slot, ty, at, name) in self.state_inits.clone() {
             self.p = at;
             self.const_init = true;
@@ -1721,9 +1989,7 @@ impl Compiler {
             let taint = std::mem::take(&mut self.lint.taint);
             self.lint.vars.insert(name, taint);
             let w = self.ty_width(ty);
-            self.emit(STORE_STATE);
-            self.emit(slot);
-            self.emit(w);
+            self.emit_slot_op(STORE_STATE, slot, w);
         }
         if let Some(at) = self.init_body {
             self.p = at;
@@ -1741,9 +2007,7 @@ impl Compiler {
             self.lint.vars.retain(|n, _| syms.contains_key(n));
         }
         // R: continue into update() on the lazy path; stop when entered at S.
-        self.emit(LOAD_STATE);
-        self.emit(done);
-        self.emit(1);
+        self.emit_slot_op(LOAD_STATE, done, 1);
         self.emit(BR_FALSE);
         let patch_x = self.code.len();
         self.emit_u16(0);
@@ -1864,8 +2128,8 @@ impl Compiler {
         }
         let id = self.buffers.len() as u8;
         self.buffers.push(BufferInfo { kind: 0, elem, comp, w: 0, h: 0 });
-        self.note_sym("buffer", &name, id, 0);
-        self.syms.insert(name, Sym { kind: SymKind::Buffer, slot: id, ty: elem_ty });
+        self.note_sym("buffer", &name, id.into(), 0);
+        self.syms.insert(name, Sym { kind: SymKind::Buffer, slot: id.into(), ty: elem_ty });
         Ok(())
     }
 
@@ -1894,8 +2158,8 @@ impl Compiler {
         }
         let id = self.buffers.len() as u8;
         self.buffers.push(BufferInfo { kind: 1, elem, comp, w: w as u16, h: h as u16 });
-        self.note_sym("buffer", &name, id, 0);
-        self.syms.insert(name, Sym { kind: SymKind::Buffer, slot: id, ty: elem_ty });
+        self.note_sym("buffer", &name, id.into(), 0);
+        self.syms.insert(name, Sym { kind: SymKind::Buffer, slot: id.into(), ty: elem_ty });
         Ok(())
     }
 
@@ -1952,7 +2216,7 @@ impl Compiler {
                     let pname = self.eat_ident()?;
                     let slot = self.n_locals;
                     self.n_locals += pty.width();
-                    self.note_sym("param", &pname, slot, pty.width());
+                    self.note_sym("param", &pname, slot.into(), pty.width());
                     param_tys.push(pty);
                     param_syms.push((pname, slot, pty));
                 }
@@ -1974,7 +2238,7 @@ impl Compiler {
         }
         for (pname, slot, pty) in &param_syms {
             self.syms
-                .insert(pname.clone(), Sym { kind: SymKind::Local, slot: *slot, ty: *pty });
+                .insert(pname.clone(), Sym { kind: SymKind::Local, slot: (*slot).into(), ty: *pty });
         }
         // args are pushed left→right (last on top), so store params in reverse.
         for (_, slot, pty) in param_syms.iter().rev() {
@@ -2138,8 +2402,8 @@ impl Compiler {
             let slot = self.alloc_local(w)?;
             self.fill_local(slot, w);
             self.lint.vars.insert(name.clone(), lint::Taint::default());
-            self.note_sym("local", &name, slot, w);
-            self.syms.insert(name, Sym { kind: SymKind::Local, slot, ty });
+            self.note_sym("local", &name, slot.into(), w);
+            self.syms.insert(name, Sym { kind: SymKind::Local, slot: slot.into(), ty });
             return Ok(());
         }
         // Struct (or matrix) with no initializer: `Agent a;` / `mat4 m;` (zeros).
@@ -2149,8 +2413,8 @@ impl Compiler {
             let slot = self.alloc_local(w)?;
             self.fill_local(slot, w);
             self.lint.vars.insert(name.clone(), lint::Taint::default());
-            self.note_sym("local", &name, slot, w);
-            self.syms.insert(name, Sym { kind: SymKind::Local, slot, ty: base_ty });
+            self.note_sym("local", &name, slot.into(), w);
+            self.syms.insert(name, Sym { kind: SymKind::Local, slot: slot.into(), ty: base_ty });
             return Ok(());
         }
         // Initialized: `T name = expr;`
@@ -2162,8 +2426,8 @@ impl Compiler {
         self.expect_sym(';')?;
         let w = self.ty_width(base_ty);
         let slot = self.alloc_local(w)?;
-        self.note_sym("local", &name, slot, w);
-        self.syms.insert(name, Sym { kind: SymKind::Local, slot, ty: base_ty });
+        self.note_sym("local", &name, slot.into(), w);
+        self.syms.insert(name, Sym { kind: SymKind::Local, slot: slot.into(), ty: base_ty });
         self.emit(fx_vm_op::STORE_LOCAL);
         self.emit(slot);
         self.emit(w);
@@ -2212,9 +2476,7 @@ impl Compiler {
             SymKind::Buffer => return self.err("cannot assign to a buffer; use buf[i] = ..."),
         };
         let w = self.ty_width(sym.ty);
-        self.emit(opc);
-        self.emit(sym.slot);
-        self.emit(w);
+        self.emit_slot_op(opc, sym.slot, w);
         Ok(())
     }
 
@@ -2229,7 +2491,7 @@ impl Compiler {
         self.coerce(it, Ty::Int)?;
         self.expect_sym(']')?;
         self.emit(fx_vm_op::LOAD_BUF);
-        self.emit(sym.slot); // buffer id
+        self.emit(sym.slot as u8); // buffer id
         Ok(sym.ty)
     }
 
@@ -2248,7 +2510,7 @@ impl Compiler {
         self.coerce(et, sym.ty)?;
         self.expect_sym(';')?;
         self.emit(fx_vm_op::STORE_BUF);
-        self.emit(sym.slot); // buffer id
+        self.emit(sym.slot as u8); // buffer id
         Ok(())
     }
 
@@ -2348,9 +2610,8 @@ impl Compiler {
             SymKind::Uniform => return self.err("cannot assign to a uniform"),
             SymKind::Buffer => return self.err("cannot assign a buffer in a for-update"),
         };
-        self.emit(opc);
-        self.emit(sym.slot);
-        self.emit(self.ty_width(sym.ty));
+        let w = self.ty_width(sym.ty);
+        self.emit_slot_op(opc, sym.slot, w);
         Ok(())
     }
 
@@ -2464,12 +2725,7 @@ impl Compiler {
                 }
                 SymKind::Buffer => return self.err("internal: buffers use LoadBuf, not a place"),
             };
-            self.emit(opc);
-            self.emit(p.base);
-            self.emit(p.stride);
-            self.emit(p.off);
-            self.emit(p.width);
-            self.emit(p.count);
+            self.emit_idx_op(opc, p);
         } else {
             let opc = match p.kind {
                 SymKind::Uniform => LOAD_UNIFORM,
@@ -2479,11 +2735,9 @@ impl Compiler {
             };
             let slot = p
                 .base
-                .checked_add(p.off)
+                .checked_add(p.off as u16)
                 .ok_or_else(|| self.mkdiag("access offset overflow"))?;
-            self.emit(opc);
-            self.emit(slot);
-            self.emit(p.width);
+            self.emit_slot_op(opc, slot, p.width);
         }
         Ok(())
     }
@@ -2502,12 +2756,7 @@ impl Compiler {
             } else {
                 STORE_LOCAL_IDX
             };
-            self.emit(opc);
-            self.emit(p.base);
-            self.emit(p.stride);
-            self.emit(p.off);
-            self.emit(p.width);
-            self.emit(p.count);
+            self.emit_idx_op(opc, p);
         } else {
             let opc = if matches!(p.kind, SymKind::State) {
                 STORE_STATE
@@ -2516,11 +2765,9 @@ impl Compiler {
             };
             let slot = p
                 .base
-                .checked_add(p.off)
+                .checked_add(p.off as u16)
                 .ok_or_else(|| self.mkdiag("access offset overflow"))?;
-            self.emit(opc);
-            self.emit(slot);
-            self.emit(p.width);
+            self.emit_slot_op(opc, slot, p.width);
         }
         Ok(())
     }
@@ -3399,9 +3646,7 @@ impl Compiler {
             SymKind::Local => fx_vm_op::LOAD_LOCAL,
             SymKind::Buffer => return self.err("a buffer must be indexed: name[i]"),
         };
-        self.emit(opc);
-        self.emit(sym.slot);
-        self.emit(sym.ty.width());
+        self.emit_slot_op(opc, sym.slot, sym.ty.width());
         Ok(sym.ty)
     }
 
@@ -3418,6 +3663,11 @@ impl Compiler {
         // Trigger ops take the trigger's NAME.
         if name == "fired" || name == "fire" {
             return self.trigger_call(name);
+        }
+        // phase_step(ph, speed) takes the state variable's NAME (D-678).
+        // phase_sync(ph, speed) too (D-684).
+        if name == "phase_step" || name == "phase_sync" {
+            return self.phase_step_call(name == "phase_sync");
         }
         // GPIO driver intrinsics (docs/design/lamp-power.md): the I2C ops aimed at
         // the pseudo device GPIO_DEV (no 7-bit I2C address reaches 0x80), which
@@ -3443,6 +3693,12 @@ impl Compiler {
                 self.emit(fx_vm_op::I2C_WRITE);
             }
             return Ok(Ty::Int);
+        }
+        // LED group queries take a group NAME in quotes (a link-time import).
+        if GROUP_FUNCS.iter().any(|g| g.0 == name) {
+            let ty = self.group_call(name)?;
+            self.lint.taint = lint::Taint::default();
+            return Ok(ty);
         }
         // Texture ops take a texture NAME (not a value) as their first argument.
         if name == "sample" || name == "paint" {
@@ -3549,7 +3805,7 @@ impl Compiler {
         if name == "sample" {
             self.expect_sym(')')?;
             self.emit(fx_vm_op::SAMPLE_TEX);
-            self.emit(sym.slot);
+            self.emit(sym.slot as u8);
             Ok(fty)
         } else {
             self.expect_sym(',')?;
@@ -3557,9 +3813,66 @@ impl Compiler {
             self.coerce(ct, fty)?;
             self.expect_sym(')')?;
             self.emit(fx_vm_op::PAINT_TEX);
-            self.emit(sym.slot);
+            self.emit(sym.slot as u8);
             Ok(Ty::Void)
         }
+    }
+
+    /// `in_group("p")` / `group_index("p")` / `group_count("p")` / `group_t("p")`
+    /// / `group_child_t("p")` (docs/design/led-groups.md): one string literal,
+    /// the group path. Emits `CallImport slot` (the `(` is already consumed),
+    /// interning `"<fn>:<path>"` into the core's import table.
+    fn group_call(&mut self, name: &str) -> Result<Ty, Diagnostic> {
+        let usage = format!("{name}() takes one group name in quotes, e.g. {name}(\"tips\")");
+        let path = match self.cur().clone() {
+            Tok::Str(p) => p,
+            _ => return self.err(usage),
+        };
+        self.advance();
+        if *self.cur() != Tok::Sym(')') {
+            return self.err(usage);
+        }
+        if !groups::valid_path(&path) {
+            return self.err(format!(
+                "group name '{path}': use 1-4 dot-separated names of a-z, 0-9 and _ (e.g. \"tips.tip3\")"
+            ));
+        }
+        let &(_, class, ret, _) = GROUP_FUNCS.iter().find(|g| g.0 == name).expect("a group function");
+        if self.cur_fn == "poll" {
+            return self.err("group queries are not available in drivers");
+        }
+        if class == IMPORT_LED_CONST && !self.in_per_led_code() {
+            return self.err(format!(
+                "{name}() reads the current LED: call it in shade() or in a function shade() calls"
+            ));
+        }
+        self.advance(); // ')'
+        let slot = match self.imports.iter().position(|i| i.func == name && i.path == path) {
+            Some(s) => s,
+            None => {
+                if self.imports.len() >= MAX_IMPORTS {
+                    return self.err(format!(
+                        "too many group queries ({} > {MAX_IMPORTS}): reuse names or combine groups",
+                        self.imports.len() + 1
+                    ));
+                }
+                self.imports.push(ImportInfo {
+                    slot: self.imports.len() as u8,
+                    func: name.to_string(),
+                    path,
+                    class,
+                    ret,
+                });
+                self.imports.len() - 1
+            }
+        };
+        self.emit(fx_vm_op::CALL_IMPORT);
+        self.emit(slot as u8);
+        Ok(match ret {
+            IMPORT_RET_BOOL => Ty::Bool,
+            IMPORT_RET_INT => Ty::Int,
+            _ => Ty::Float,
+        })
     }
 
     /// Parse a builtin's arguments; their lint taints land in `lint.arg_taints`.
@@ -4308,7 +4621,11 @@ impl Compiler {
         let mut report = MemoReport { n_state: self.n_state, prep_entry: NO_ENTRY, ..Default::default() };
         if self.optimize {
             let bufs = self.buf_shapes();
-            let memo_cfg = self.memo.clone();
+            let mut memo_cfg = self.memo.clone();
+            if let Some(m) = memo_cfg.as_mut() {
+                // CallImport's variance follows its import's class.
+                m.import_classes = self.imports.iter().map(|i| i.class).collect();
+            }
             let (code, rep) = opt::optimize(
                 &self.code,
                 &mut self.consts,
@@ -4352,10 +4669,30 @@ impl Compiler {
         b.extend_from_slice(b"FXB1");
         // D-557: the oldest format that describes this effect (1 unless it
         // uses a newer widget kind), so old firmware keeps loading the rest.
-        b.push(if is_driver { FXB_FORMAT_V1 } else { fxb_format_for(&self.uniforms) });
+        // Format 4 (phase_step) keeps format 3's wide header: formats are linear.
+        // Format 5 (phase_sync) likewise.
+        let linked = !self.imports.is_empty();
+        let wide = self.n_state > u8::MAX as u16
+            || self.n_uniform_slots > u8::MAX as u16
+            || self.uses_phase_step
+            || self.uses_phase_sync
+            || linked;
+        b.push(if linked {
+            FXB_FORMAT_LINK
+        } else if self.uses_phase_sync {
+            FXB_FORMAT_SYNC
+        } else if self.uses_phase_step {
+            FXB_FORMAT_PHASE
+        } else if wide {
+            FXB_FORMAT_WIDE
+        } else if is_driver {
+            FXB_FORMAT_V1
+        } else {
+            fxb_format_for(&self.uniforms)
+        });
         b.push(flags); // flags
-        b.push(self.n_state);
-        b.push(self.n_uniform_slots);
+        b.push(self.n_state.min(u8::MAX as u16) as u8);
+        b.push(self.n_uniform_slots.min(u8::MAX as u16) as u8);
         // manifest: the uniform-manifest JSON, embedded so the DEVICE knows each
         // uniform's name/slot/width (the VM skips it; get_effect_uniforms echoes
         // it, and native OSC input resolves addresses against it — FUG-121). The
@@ -4373,6 +4710,20 @@ impl Compiler {
         b.extend_from_slice(&(self.code.len() as u16).to_le_bytes());
         b.extend_from_slice(&self.update_entry.to_le_bytes());
         b.extend_from_slice(&self.shade_entry.to_le_bytes());
+        if wide {
+            // Format 3: the full counts follow the fixed header.
+            b.extend_from_slice(&self.n_state.to_le_bytes());
+            b.extend_from_slice(&self.n_uniform_slots.to_le_bytes());
+        }
+        if linked {
+            // Format 6: ext_len, then the extension block (one IMPORTS TLV).
+            let v = imports_value(&self.imports);
+            let ext_len = 3 + v.len();
+            b.extend_from_slice(&(ext_len as u16).to_le_bytes());
+            b.push(EXT_TAG_IMPORTS);
+            b.extend_from_slice(&(v.len() as u16).to_le_bytes());
+            b.extend_from_slice(&v);
+        }
         b.extend_from_slice(&manifest);
         for c in &self.consts {
             b.extend_from_slice(&c.to_le_bytes());
@@ -4405,12 +4756,14 @@ impl Compiler {
         // the trailing bytes, and runs the effect as before (no restore).
         if !self.shared_state.is_empty() {
             for &(slot, w) in &self.shared_state {
-                b.push(slot);
+                b.push(slot as u8); // < 256: checked at the declaration
                 b.push(w);
             }
             b.push(self.shared_state.len() as u8);
         }
         let mut warnings = self.lint.warnings;
+        // Unbounded `state` accumulators (lint.rs): a token pass over the source.
+        warnings.extend(lint::unbounded_state(&self.lx_toks));
         warnings.extend(self.perf_warnings);
         Compiled {
             fxb: b,
@@ -4419,6 +4772,7 @@ impl Compiler {
             memo: report,
             warnings,
             symbols: self.dbg_syms,
+            imports: self.imports,
         }
     }
 }
@@ -4441,8 +4795,23 @@ pub fn disassemble(fxb: &[u8]) -> String {
         return "; error: bad magic (expected FXB1)\n".into();
     }
     let ver = fxb[4];
-    let n_state = fxb[6];
-    let n_uniform_slots = fxb[7];
+    let wide = ver >= FXB_FORMAT_WIDE && fxb.len() >= 22;
+    // Format 6: the extension block (IMPORTS) after the wide header.
+    let ext: &[u8] = if ver >= FXB_FORMAT_LINK && fxb.len() >= 24 {
+        let ext_len = u16::from_le_bytes([fxb[22], fxb[23]]) as usize;
+        match fxb.get(24..24 + ext_len) {
+            Some(e) => e,
+            None => return "; error: extension block exceeds buffer\n".into(),
+        }
+    } else {
+        &[]
+    };
+    let imports = imports_from_ext(ext);
+    let (n_state, n_uniform_slots) = if wide {
+        (u16::from_le_bytes([fxb[18], fxb[19]]), u16::from_le_bytes([fxb[20], fxb[21]]))
+    } else {
+        (fxb[6] as u16, fxb[7] as u16)
+    };
     let manifest_len = u16::from_le_bytes([fxb[8], fxb[9]]) as usize;
     let n_consts = u16::from_le_bytes([fxb[10], fxb[11]]) as usize;
     let code_len = u16::from_le_bytes([fxb[12], fxb[13]]) as usize;
@@ -4460,7 +4829,21 @@ pub fn disassemble(fxb: &[u8]) -> String {
         entry_label(shade_entry)
     );
 
-    let mut o = 18usize;
+    if !imports.is_empty() {
+        let _ = writeln!(out, "; imports ({}, hash {:08x}):", imports.len(), imports_hash_of(ext));
+        for i in &imports {
+            let _ = writeln!(
+                out,
+                ";   [{}] {} ({}, {}, default {})",
+                i.slot,
+                i.sym(),
+                if i.class == IMPORT_FIXTURE_CONST { "fixture" } else { "led" },
+                ["bool", "int", "unit"].get(i.ret as usize).unwrap_or(&"?"),
+                i.default_raw()
+            );
+        }
+    }
+    let mut o = fxb_header_len(fxb);
     let consts_off = o + manifest_len;
     o = consts_off;
     // Const pool (raw 32-bit words shown as both f32 and i32 — the compiler types
@@ -4511,7 +4894,12 @@ pub fn disassemble(fxb: &[u8]) -> String {
         if pc == shade_entry as usize && shade_entry != NO_ENTRY {
             out.push_str("shade:\n");
         }
-        let (text, len) = decode_op(code, pc);
+        let (mut text, len) = decode_op(code, pc);
+        if code[pc] == fx_vm_op::CALL_IMPORT {
+            if let Some(i) = imports.get(*code.get(pc + 1).unwrap_or(&255) as usize) {
+                let _ = write!(text, " ; {}", i.sym());
+            }
+        }
         let _ = writeln!(out, "{pc:>5}: {text}");
         if len == 0 {
             break;
@@ -4519,6 +4907,94 @@ pub fn disassemble(fxb: &[u8]) -> String {
         pc += len;
     }
     out
+}
+
+/// The `.fxb` header length (the offset of the manifest): 18 before format 3,
+/// 22 for formats 3..=5, `24 + ext_len` from format 6 (fx_vm::Program::parse).
+pub fn fxb_header_len(fxb: &[u8]) -> usize {
+    let ver = fxb.get(4).copied().unwrap_or(0);
+    if ver < FXB_FORMAT_WIDE {
+        18
+    } else if ver < FXB_FORMAT_LINK {
+        22
+    } else {
+        24 + fxb.get(22..24).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]) as usize)
+    }
+}
+
+/// The IMPORTS value inside an extension block (None when absent/malformed).
+fn imports_value_of(ext: &[u8]) -> Option<&[u8]> {
+    let mut o = 0;
+    while o + 3 <= ext.len() {
+        let len = u16::from_le_bytes([ext[o + 1], ext[o + 2]]) as usize;
+        let v = ext.get(o + 3..o + 3 + len)?;
+        if ext[o] == EXT_TAG_IMPORTS {
+            return Some(v);
+        }
+        o += 3 + len;
+    }
+    None
+}
+
+/// The import hash of an extension block: FNV-1a over the IMPORTS value (1 if
+/// that is 0); 0 with no imports. Matches fx_vm's `Program::import_hash`.
+fn imports_hash_of(ext: &[u8]) -> u32 {
+    match imports_value_of(ext) {
+        Some(v) if !imports_from_ext(ext).is_empty() => match fnv1a32(v) {
+            0 => 1,
+            h => h,
+        },
+        _ => 0,
+    }
+}
+
+/// FNV-1a 32 (offset 0x811c9dc5, prime 0x01000193).
+pub fn fnv1a32(b: &[u8]) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for &x in b {
+        h = (h ^ x as u32).wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+/// Decode an extension block's IMPORTS table (empty when absent/malformed).
+pub fn imports_from_ext(ext: &[u8]) -> Vec<ImportInfo> {
+    let Some(v) = imports_value_of(ext) else { return Vec::new() };
+    let n = *v.first().unwrap_or(&0) as usize;
+    let mut out = Vec::new();
+    let mut o = 1;
+    for slot in 0..n {
+        let Some(h) = v.get(o..o + 7) else { return Vec::new() };
+        let sl = h[6] as usize;
+        let Some(sym) = v.get(o + 7..o + 7 + sl).and_then(|b| std::str::from_utf8(b).ok()) else {
+            return Vec::new();
+        };
+        let (func, path) = sym.split_once(':').unwrap_or((sym, ""));
+        out.push(ImportInfo { slot: slot as u8, func: func.into(), path: path.into(), class: h[0], ret: h[1] });
+        o += 7 + sl;
+    }
+    if o != v.len() || n > MAX_IMPORTS {
+        return Vec::new();
+    }
+    out
+}
+
+/// A compiled `.fxb`'s imports (empty for a core without any).
+pub fn fxb_imports(fxb: &[u8]) -> Vec<ImportInfo> {
+    if fxb.len() < 24 || &fxb[0..4] != b"FXB1" || fxb[4] < FXB_FORMAT_LINK {
+        return Vec::new();
+    }
+    let ext_len = u16::from_le_bytes([fxb[22], fxb[23]]) as usize;
+    fxb.get(24..24 + ext_len).map(imports_from_ext).unwrap_or_default()
+}
+
+/// A compiled `.fxb`'s import hash (0 when it has no imports).
+pub fn fxb_import_hash(fxb: &[u8]) -> u32 {
+    if fxb.len() < 24 || &fxb[0..4] != b"FXB1" || fxb[4] < FXB_FORMAT_LINK {
+        return 0;
+    }
+    let ext_len = u16::from_le_bytes([fxb[22], fxb[23]]) as usize;
+    fxb.get(24..24 + ext_len).map_or(0, imports_hash_of)
 }
 
 fn entry_label(e: u16) -> String {
@@ -4721,6 +5197,17 @@ fn decode_op(code: &[u8], pc: usize) -> (String, usize) {
         }
         LOAD_CTX_LANES => (format!("LOAD_CTX_LANES {} src={} [{}..+{}]", ctx_name(b(0)), b(1), b(2), b(3)), 5),
         MUL_ADD => (format!("MUL_ADD n={}", b(0)), 2),
+        LOAD_UNIFORM_W => (format!("LOAD_UNIFORM_W slot={} n={}", u16at(0), b(2)), 4),
+        LOAD_STATE_W => (format!("LOAD_STATE_W slot={} n={}", u16at(0), b(2)), 4),
+        STORE_STATE_W => (format!("STORE_STATE_W slot={} n={}", u16at(0), b(2)), 4),
+        LOAD_STATE_IDX_W => (
+            format!("LOAD_STATE_IDX_W base={} stride={} off={} n={} count={}", u16at(0), b(2), b(3), b(4), b(5)),
+            7,
+        ),
+        STORE_STATE_IDX_W => (
+            format!("STORE_STATE_IDX_W base={} stride={} off={} n={} count={}", u16at(0), b(2), b(3), b(4), b(5)),
+            7,
+        ),
         BIN_PAIR => (
             format!(
                 "BIN_PAIR {} {} {}",
@@ -4730,6 +5217,9 @@ fn decode_op(code: &[u8], pc: usize) -> (String, usize) {
             ),
             6,
         ),
+        PHASE_STEP => (format!("PHASE_STEP frac={} slot={} hidden={}", b(0), u16at(1), u16at(3)), 6),
+        PHASE_SYNC => (format!("PHASE_SYNC frac={} slot={} hidden={} last={}", b(0), u16at(1), u16at(3), u16at(5)), 8),
+        CALL_IMPORT => (format!("CALL_IMPORT {}", b(0)), 2),
         other => (format!("?? 0x{other:02x}"), 0),
     }
 }
@@ -5019,6 +5509,23 @@ mod fx_vm_op {
     pub const PUSH_CONSTS: u8 = 122;
     pub const LOAD_CTX_LANES: u8 = 123;
     pub const MUL_ADD: u8 = 124;
+    // Wide slots (format 3; fx_vm::FORMAT_WIDE): the narrow forms with a u16
+    // slot / base, emitted only for state / uniform slots past 255.
+    pub const LOAD_UNIFORM_W: u8 = 125;
+    pub const LOAD_STATE_W: u8 = 126;
+    pub const STORE_STATE_W: u8 = 127;
+    pub const LOAD_STATE_IDX_W: u8 = 128;
+    pub const STORE_STATE_IDX_W: u8 = 129;
+    // D-678 exact phase accumulator (format 4; fx_vm::FORMAT_PHASE).
+    pub const PHASE_STEP: u8 = 130;
+    // D-684 shared-clock phase (format 5; fx_vm::FORMAT_SYNC).
+    pub const PHASE_SYNC: u8 = 131;
+    pub const CALL_IMPORT: u8 = 132;
+}
+
+/// `PhaseStep`'s frac operand for a float phase (mirrors fx_vm::PHASE_F32).
+const fn fx_vm_phase_f32() -> u8 {
+    0
 }
 
 /// `.fxb` flags bit: a buffer descriptor table follows `code` (mirrors

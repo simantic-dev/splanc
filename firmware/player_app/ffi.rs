@@ -45,9 +45,10 @@ use ledmapper_player::{upload_malformed, upload_too_large, Player};
 use ledmapper_view::ledmapper::v1 as pv;
 use pv::client_message::Msg as CArm;
 use ledmapper_store::{
-    decode_submit_map_streamed, decode_submit_topology_streamed, dump, envelope_arm,
+    decode_submit_map_streamed, decode_submit_topology_streamed, dump, envelope_arm, groups,
     parse_upload_chunk, BlockReader, StoreError, StoredAssociation, StoredTopoGeom,
-    Str64, ARM_GET_STORED_MAP, ARM_SUBMIT_MAP, ARM_SUBMIT_TOPOLOGY,
+    Str64, ARM_GET_STORED_MAP, ARM_SUBMIT_GROUPS, ARM_SUBMIT_MAP, ARM_SUBMIT_MODULE,
+    ARM_SUBMIT_TOPOLOGY,
 };
 use micropb::PbRead;
 
@@ -87,6 +88,9 @@ pub mod sntp_ffi;
 pub mod rtc_ffi;
 // Wall-clock schedules (sched_ffi.rs, docs/design/schedule.md).
 pub mod sched_ffi;
+// LED groups: group modules, the module store and linking (gm.rs, docs/design/led-groups.md).
+pub mod gm;
+pub use gm::*;
 
 /// The frame's `ClientMessage` arm, read IN PLACE (pbview: no by-value
 /// envelope, no capacity profile). None when the frame isn't a valid encoding.
@@ -115,6 +119,14 @@ static mut MAP_META: Option<(Str64, u32)> = None;
 /// The resident topology geometry (branch points + segments); the per-LED
 /// associations are folded into FX_LED_TOPO, not kept here. Borrows ARENA.
 static mut GEOM: Option<StoredTopoGeom<'static>> = None;
+/// The stored LED groups (docs/design/led-groups.md §2.6). Never resident: the
+/// submit_groups frame is persisted verbatim (main.cpp kGroupsPath) and the
+/// `LedGroups` body is read back out of it on demand (lm_groups_read) for
+/// get_stored_map. HAS_GROUPS: groups are stored; GROUPS_HASH: FNV-1a 32 of the
+/// body; GROUPS_BODY: the body's (offset, length) inside the frame (= the file).
+static mut HAS_GROUPS: bool = false;
+static mut GROUPS_HASH: u32 = 0;
+static mut GROUPS_BODY: (u32, u32) = (0, 0);
 // BssOption, not Option, for this and the other big Option statics/deck fields: its
 // empty state is all-zero bytes, so they live in .bss instead of .data (which the image
 // would also carry in flash; see //firmware/bss).
@@ -134,8 +146,10 @@ static mut PLAYER: BssOption<Player> = BssOption::NONE;
 /// manifest) — a rich shader is well under 2 KiB. Keep this tight: it is static
 /// RAM out of the heap pool the TLS record buffers need (mbedtls_ssl_setup
 /// fails with -0x7F00 when the heap can't spare ~28 KiB for a session).
-/// submit_effect rejects a larger upload with `effect_too_large`.
-const FX_MAX_BYTES: usize = 4 * 1024;
+/// submit_effect rejects a larger upload with `effect_too_large`. Per chip, from
+/// led_caps.bzl: 4 KiB on the C6 (and the host tests), 16 KiB on the P4, 1 MiB on the
+/// desktop host player (`:player_ffi_host_player`): it has the RAM for any effect.
+const FX_MAX_BYTES: usize = parse_cap(env!("LM_FX_MAX_BYTES"));
 
 // -- FX decks (docs/design/uniform-keypoints.md) -----------------------------
 // Two effects run at once — deck A (0) and deck B (1) — and lm_fx_shade blends
@@ -195,6 +209,8 @@ struct DeckState {
     /// re-zero the struct per LED. Reset on load so no previous effect's values
     /// leak.
     shade_led: BssOption<FxLed>,
+    /// LED groups: the link region this deck's core is bound to (gm.rs).
+    link: gm::DeckLink,
 }
 
 impl DeckState {
@@ -216,6 +232,7 @@ impl DeckState {
         arena_len: 0,
         morph: Morph::new(),
         shade_led: BssOption::NONE,
+        link: gm::DeckLink::EMPTY,
     };
 
     fn loaded(&self) -> bool {
@@ -450,7 +467,20 @@ static mut OSC_XF_TOWARD: usize = DECK_A_IDX;
 /// datagram (lm_osc_mailbox_bytes / lm_osc_mailbox_bind), so a board that never
 /// sees OSC pays nothing and the boot-time LED sizing (board.max_leds, derived
 /// from the heap left after the image's .data/.bss) is untouched.
+/// 12 entries on the C6 (60 B each). The P4 has the internal RAM for 32: a host
+/// driving several mat4 uniforms (4 entries each) per frame overflowed 12 and
+/// dropped whole matrices (lamp stutter).
+#[cfg(not(lm_ota_inapp))]
 type OscMailbox = osc::Mailbox<12>;
+#[cfg(lm_ota_inapp)]
+type OscMailbox = osc::Mailbox<32>;
+/// OSC counters since boot for the console (lm_osc_stats): datagrams posted,
+/// messages kept, frames whose drain applied something, most entries waiting at
+/// one drain. Touched only under the firmware's OSC critical section.
+static mut OSC_RX: u32 = 0;
+static mut OSC_POSTED: u32 = 0;
+static mut OSC_DRAINS: u32 = 0;
+static mut OSC_FILL_MAX: u32 = 0;
 static mut OSC_MAILBOX: *mut OscMailbox = core::ptr::null_mut();
 
 /// The OSC mailbox, if one has been bound.
@@ -551,8 +581,13 @@ unsafe fn osc_write(mask: u8, slot: u16, vals: &[f32]) {
 /// fixed8 vec4 trail on 256 LEDs is 1 KB, an f32 one 4 KB; the VM clamps a
 /// program that would need more. Static, so its pointer is stable for the
 /// process; bound once per effect load. Persists across frames (buffer
-/// semantics) and is zeroed on (re)load for a clean start.
-const FX_ARENA_BYTES: usize = 24 * 1024; // 24 KB
+/// semantics) and is zeroed on (re)load for a clean start. The desktop host
+/// player (`:player_ffi_host_player`) overrides the size with the
+/// `LM_FX_ARENA_BYTES` rustc_env: its per-LED buffers span a far larger map.
+const FX_ARENA_BYTES: usize = match option_env!("LM_FX_ARENA_BYTES") {
+    Some(s) => parse_cap(s),
+    None => 24 * 1024, // 24 KB
+};
 static mut FX_ARENA: [u8; FX_ARENA_BYTES] = [0; FX_ARENA_BYTES];
 
 // -- per-LED memo cache (fx_compiler::memo / fx_vm LoadLedCache) --------------
@@ -791,6 +826,7 @@ pub unsafe extern "C" fn lm_clock_observe(now_ms: i64) -> i64 {
         let shift = dt - CLOCK_LAST_DT;
         player().shift_time_base(shift);
         (*addr_of_mut!(SCHED)).shift(shift);
+        xf_glide_shift(shift);
         let cap = tex_q_cap(TEX_Q.total);
         for k in 0..TEX_Q.len {
             let i = (TEX_Q.head + k) % cap.max(1);
@@ -872,6 +908,9 @@ static mut FX_F_LEDS: u32 = 0;
 // Q16.16 mirrors of time/dt, converted ONCE per frame in lm_fx_update so the
 // per-LED shade sweep copies them (no soft-float per LED) — FUG-122.
 static mut FX_F_TIME_FIX: i32 = 0;
+/// The last frame's effect clock in Q16.16 ticks (`Frame::ticks`, D-684), for
+/// the init() frame at load.
+static mut FX_F_TICKS: u32 = 0;
 static mut FX_F_DT_FIX: i32 = 0;
 /// The whole shade() Frame, built ONCE per frame by lm_fx_update. Building it per
 /// LED (`FxFrame { .., ..Default::default() }`) costs a ROM memset of its ~70-byte
@@ -1447,6 +1486,8 @@ pub extern "C" fn lm_player_init(default_led_count: u32) {
         }
         *addr_of_mut!(MAP_META) = None;
         *addr_of_mut!(GEOM) = None;
+        groups_forget();
+        gm::reset();
         FX_TOPO_READY = false;
         FX_UV_READY = false;
         FX_ROOM_READY = false;
@@ -1550,6 +1591,16 @@ pub unsafe extern "C" fn lm_player_set_build_info(
     player().set_build_info(commit_s, dirty, version_s);
 }
 
+/// Why the device last restarted (proto LastReset), echoed in every welcome with the
+/// uptime. Call once after `lm_player_init` (main.cpp maps esp_reset_reason()).
+///
+/// # Safety
+/// Call from the firmware's single player context, like the other setters.
+#[no_mangle]
+pub unsafe extern "C" fn lm_player_set_last_reset(reason: u32) {
+    player().set_last_reset(reason);
+}
+
 /// A feature only the firmware knows at run time, served after the static ones in
 /// welcome.features and the agent manifest (the flash: "flash_<jedec>_suspend_on|off", PR-41).
 ///
@@ -1613,21 +1664,26 @@ pub unsafe extern "C" fn lm_set_tls_info(
 /// identity's state, once published) — from the player's live identity, so a
 /// rename is advertised on the next reply.
 unsafe fn with_mdns_service<R>(ip: [u8; 4], f: impl FnOnce(&ledmapper_mdns::Service) -> R) -> R {
+    with_mdns_service_named(ip, player().device_name(), f)
+}
+
+/// [`with_mdns_service`] under the display name `name` (a goodbye's old name).
+unsafe fn with_mdns_service_named<R>(ip: [u8; 4], name: &str, f: impl FnOnce(&ledmapper_mdns::Service) -> R) -> R {
     let p = player();
     let mut hb = [0u8; 13];
     let host = ledmapper_mdns::host_label(p.mac(), &mut hb);
     let mut ab = [0u8; 63];
-    let alias = ledmapper_mdns::name_label(p.device_name(), &mut ab);
+    let alias = ledmapper_mdns::name_label(name, &mut ab);
     let tls = tls_state();
     let txt = [
         ("id", p.mac()),
-        ("name", p.device_name()),
+        ("name", name),
         ("fw", p.fw_version()),
         ("path", "/.well-known/splanc.json"),
         ("tls", tls),
     ];
     let txt: &[(&str, &str)] = if tls.is_empty() { &txt[..4] } else { &txt };
-    let svc = ledmapper_mdns::Service { host, instance: p.device_name(), alias, port: 443, ip, txt };
+    let svc = ledmapper_mdns::Service { host, instance: name, alias, port: 443, ip, txt };
     f(&svc)
 }
 
@@ -1676,6 +1732,48 @@ pub unsafe extern "C" fn lm_mdns_announce(ip: *const u8, out: *mut u8, cap: usiz
     let ip = [*ip, *ip.add(1), *ip.add(2), *ip.add(3)];
     let o = core::slice::from_raw_parts_mut(out, cap);
     match with_mdns_service(ip, |s| ledmapper_mdns::announce(s, o)) {
+        Some(n) => {
+            let a = &mut *addr_of_mut!(MDNS_ANNOUNCED);
+            let name = player().device_name().as_bytes();
+            a.len = name.len().min(a.name.len());
+            a.name[..a.len].copy_from_slice(&name[..a.len]);
+            n as i32
+        }
+        None => -2,
+    }
+}
+
+/// The display name the last announcement carried (lm_mdns_announce): what browsers
+/// have cached, so a rename knows which names to withdraw (lm_mdns_goodbye). Only an
+/// announcement sets it, not a reply: a query answered between a rename and its
+/// goodbye must not make the old name look already withdrawn.
+struct MdnsAnnounced {
+    name: [u8; 64],
+    len: usize,
+}
+static mut MDNS_ANNOUNCED: MdnsAnnounced = MdnsAnnounced { name: [0; 64], len: 0 };
+
+/// After a rename: a goodbye (TTL 0) for the service under the name last announced,
+/// for 224.0.0.251:5353, so browsers drop the old name now instead of in up to 75
+/// minutes. Returns its length, 0 when there is nothing to withdraw (never announced,
+/// or the name is unchanged since), or -2 when it doesn't fit. Follow it with
+/// lm_mdns_announce.
+///
+/// # Safety
+/// `ip` points to 4 readable bytes, `out` to `cap` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn lm_mdns_goodbye(ip: *const u8, out: *mut u8, cap: usize) -> i32 {
+    if ip.is_null() || out.is_null() {
+        return -1;
+    }
+    let a = &*addr_of!(MDNS_ANNOUNCED);
+    let old = core::str::from_utf8(&a.name[..a.len]).unwrap_or("");
+    if old.is_empty() || old == player().device_name() {
+        return 0;
+    }
+    let ip = [*ip, *ip.add(1), *ip.add(2), *ip.add(3)];
+    let o = core::slice::from_raw_parts_mut(out, cap);
+    match with_mdns_service_named(ip, old, |s| ledmapper_mdns::goodbye(s, o)) {
         Some(n) => n as i32,
         None => -2,
     }
@@ -1967,6 +2065,30 @@ fn encode_reply(reply: &pb::ServerMessage, out: *mut u8, out_cap: usize) -> i32 
 ///
 /// # Safety
 /// `data` must point to `len` readable bytes; `out` to `out_cap` writable.
+/// Set while [`lm_player_replay`] dispatches a stored frame.
+static mut REPLAYING: bool = false;
+
+/// [`lm_player_handle`] for a frame replayed from flash (the boot effect, a power-on or
+/// kiosk snapshot), not received: a submit_effect{hold} there is what loopTask persisted
+/// for a held deck-A load (fx_hold, D-680), and it loads like any stored upload instead
+/// of being refused as a hold that reached the wrong path.
+///
+/// # Safety
+/// As [`lm_player_handle`].
+#[no_mangle]
+pub unsafe extern "C" fn lm_player_replay(
+    data: *const u8,
+    len: usize,
+    now_ms: i64,
+    out: *mut u8,
+    out_cap: usize,
+) -> i32 {
+    REPLAYING = true;
+    let n = lm_player_handle(data, len, now_ms, now_ms, out, out_cap);
+    REPLAYING = false;
+    n
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn lm_player_handle(
     data: *const u8,
@@ -1984,11 +2106,29 @@ pub unsafe extern "C" fn lm_player_handle(
     // A control change scheduled on the shared time base (apply_at_ms) waits in
     // SCHED for its frame boundary; the reply goes now.
     if let Some(n) = sched_intercept(frame, recv_ms, out, out_cap) {
+        // An untimed start of a held load ("fx_hold"): loaded now, before the reply goes.
+        if core::mem::take(&mut *addr_of_mut!(HELD_LOAD_NOW)) {
+            if let Some(s) = (*addr_of_mut!(STAGED)).take() {
+                let (deck_was, store_was) = (FX_LAST_DECK, effect_store::LAST_WAS_STORE);
+                let ok = matches!(
+                    handle_submit_effect(core::slice::from_raw_parts(s.frame, s.len)).r#msg,
+                    Some(pb::ServerMessage_::Msg::ResultReady(_))
+                );
+                FX_LAST_DECK = deck_was;
+                effect_store::LAST_WAS_STORE = store_was;
+                held_done(s, ok);
+            }
+        }
         return n;
     }
     let reply = match envelope_arm(frame) {
         Some(ARM_SUBMIT_MAP) => handle_map_upload(frame, frame.len()),
         Some(ARM_SUBMIT_TOPOLOGY) => handle_topology_upload(frame, |r: &mut &[u8]| *r = frame, frame.len()),
+        // LED groups: checked in place (never decoded into a struct), persisted by main.cpp.
+        Some(ARM_SUBMIT_GROUPS) => handle_submit_groups(frame),
+        // A group module (feature "fx_link"): checked, bound to the loaded decks whose core
+        // it was built for, kept (main.cpp persists it after the reply).
+        Some(ARM_SUBMIT_MODULE) => gm::handle_submit_module(frame),
         // Dump the stored map+topology (it lives in the arena, not the session
         // core) back out to the phone, one MappingBundle byte-window per call.
         // Encoded ZERO-COPY straight into `out` (never a fat by-value
@@ -2117,7 +2257,7 @@ const LIVE_SLOTS: usize = 16;
 #[derive(Clone, Copy)]
 struct LiveVal {
     deck: u8,
-    slot: u8,
+    slot: u16,
     n: u8,
     vals: [f32; 4],
 }
@@ -2134,7 +2274,7 @@ impl LiveMailbox {
     fn clear(&mut self) {
         self.len = 0;
     }
-    fn find(&self, deck: u8, slot: u8) -> Option<usize> {
+    fn find(&self, deck: u8, slot: u16) -> Option<usize> {
         self.e[..self.len].iter().position(|v| v.deck == deck && v.slot == slot)
     }
 }
@@ -2172,11 +2312,11 @@ pub unsafe extern "C" fn lm_live_post(data: *const u8, len: usize) -> u32 {
     let mut fresh = 0;
     for uv in m.values() {
         let n = uv.value().count();
-        if n > osc::MAX_WIDTH || uv.slot() as usize + n > u8::MAX as usize {
+        if n > osc::MAX_WIDTH || uv.slot() as usize + n > ledmapper_fx_vm::MAX_UNIFORM_SLOTS {
             return 0;
         }
         for k in 0..chunks(n) {
-            if mb.find(d, (uv.slot() as usize + 4 * k) as u8).is_none() {
+            if mb.find(d, (uv.slot() as usize + 4 * k) as u16).is_none() {
                 fresh += 1;
             }
         }
@@ -2196,7 +2336,7 @@ pub unsafe extern "C" fn lm_live_post(data: *const u8, len: usize) -> u32 {
         }
         for k in 0..chunks(n) {
             let part = &all[4 * k..(4 * k + 4).min(n)];
-            let mut v = LiveVal { deck: d, slot: (uv.slot() as usize + 4 * k) as u8, n: part.len() as u8, vals: [0.0; 4] };
+            let mut v = LiveVal { deck: d, slot: (uv.slot() as usize + 4 * k) as u16, n: part.len() as u8, vals: [0.0; 4] };
             v.vals[..part.len()].copy_from_slice(part);
             match mb.find(d, v.slot) {
                 Some(i) => mb.e[i] = v,
@@ -2273,12 +2413,42 @@ pub const SCHED_BRIGHTNESS: u32 = 2;
 unsafe fn sched_intercept(frame: &[u8], now_ms: i64, out: *mut u8, out_cap: usize) -> Option<i32> {
     let at = match client_arm(frame)? {
         CArm::SetUniforms(m) => m.apply_at_ms(),
-        CArm::SetEffect(m) => m.apply_at_ms(),
+        CArm::SetEffect(m) => {
+            // The start of a held direct load ("fx_hold"): it loads on this set_effect's
+            // frame, or here and now without a time (or when its time has passed).
+            let due = apply_due(m.apply_at_ms(), player().time_base_ms(), now_ms);
+            if let Some(n) = start_held(&m, due, out, out_cap) {
+                return Some(n);
+            }
+            m.apply_at_ms()
+        }
         CArm::SetCrossfade(m) => m.apply_at_ms(),
         CArm::SetBrightness(m) => m.apply_at_ms(),
+        // A hold the transport didn't take (only the C6 netstack's dispatch does): refused,
+        // never loaded on arrival. Except a stored file's replay (lm_player_replay): a held
+        // load is persisted as its submit_effect{hold}, and at boot it is the effect to run.
+        CArm::SubmitEffect(m) if m.hold() && !REPLAYING => {
+            return Some(encode_reply(&fx_error("busy", "held loads are not taken on this path"), out, out_cap));
+        }
         _ => return None,
     };
-    let due = apply_due(at, player().time_base_ms(), now_ms)?;
+    let Some(due) = apply_due(at, player().time_base_ms(), now_ms) else {
+        // A glide on arrival ("xf_ramp"): started here, from this frame on (the session
+        // core only cuts).
+        if let Some(CArm::SetCrossfade(m)) = client_arm(frame) {
+            if m.duration_ms() > 0 {
+                // Between two loaded decks it starts one frame on (xf_arrival_lead_ms), so the
+                // crossfade hold paces its first two-deck frame already.
+                let start = now_ms + xf_arrival_lead_ms();
+                if start > now_ms {
+                    XF_GLIDE_DUE = XF_GLIDE_DUE.min(start);
+                }
+                sched_ffi::start_xf_ramp(m.position(), m.mode(), m.duration_ms(), m.curve(), start);
+                return Some(encode_reply(&player().welcome_reply(), out, out_cap));
+            }
+        }
+        return None;
+    };
     let reply = match client_arm(frame)? {
         CArm::SetUniforms(_) => {
             note_set_uniforms(frame);
@@ -2290,6 +2460,11 @@ unsafe fn sched_intercept(frame: &[u8], now_ms: i64, out: *mut u8, out_cap: usiz
         }
         _ => player().welcome_reply(),
     };
+    if let Some(CArm::SetCrossfade(m)) = client_arm(frame) {
+        if m.duration_ms() > 0 {
+            XF_GLIDE_DUE = XF_GLIDE_DUE.min(due);
+        }
+    }
     let q = &mut *addr_of_mut!(SCHED);
     q.push(due, frame, |f| {
         sched_apply_frame(f);
@@ -2305,6 +2480,11 @@ unsafe fn sched_apply_frame(frame: &[u8]) -> u32 {
     match client_arm(frame) {
         Some(CArm::SetUniforms(_)) => apply_set_uniforms(frame),
         Some(CArm::SetEffect(m)) => apply_set_effect(m.effect_id(), deck_index(m.deck())),
+        // A glide ("xf_ramp") starts on its frame, every fixture given it on the same one.
+        Some(CArm::SetCrossfade(m)) if m.duration_ms() > 0 => {
+            XF_GLIDE_DUE = i64::MAX;
+            sched_ffi::start_xf_ramp(m.position(), m.mode(), m.duration_ms(), m.curve(), sched_ffi::frame_ms());
+        }
         Some(CArm::SetCrossfade(m)) => {
             note_xf_toward(m.position());
             player().set_crossfade(m.position(), m.mode());
@@ -2327,14 +2507,26 @@ unsafe fn sched_apply_frame(frame: &[u8]) -> u32 {
 pub unsafe extern "C" fn lm_sched_apply(now_ms: i64) -> u32 {
     sched_ffi::set_frame_ms(now_ms);
     // The schedule's brightness ramp / timed crossfade (a few float ops while one runs).
-    let mut bits = staged_due(now_ms) | sched_ffi::ramps_frame(now_ms);
+    let staged = staged_due(now_ms);
+    let mut bits = staged | sched_ffi::ramps_frame(now_ms);
+    // A staged effect load due on this frame: what is scheduled for its time or later
+    // applies after it (lm_fx_staged_apply), on this frame, so the incoming effect's start
+    // values (set_uniforms{effect_id}, "fx_values_for") land on it, not on the outgoing one.
+    let upto = match *addr_of!(STAGED) {
+        Some(s) if staged != 0 && now_ms - s.due < STAGED_DEFER_MS => s.due - 1,
+        _ => now_ms,
+    };
     let q = &mut *addr_of_mut!(SCHED);
-    if q.next_due().map_or(true, |d| d > now_ms) {
+    if q.next_due().map_or(true, |d| d > upto) {
         return bits;
     }
-    q.pop_due(now_ms, |f| bits |= sched_apply_frame(f));
+    q.pop_due(upto, |f| bits |= sched_apply_frame(f));
     bits
 }
+
+/// How long changes due with a staged load wait for it (lm_fx_staged_apply runs on the
+/// same frame; a build that never calls it doesn't hold them past this).
+const STAGED_DEFER_MS: i64 = 1000;
 
 // -- a staged effect load (mesh M6, docs/design/mesh-m6.md) ------------------
 // A shared effect (a whole submit_effect frame, up to the effect buffer's 4 KiB of
@@ -2355,16 +2547,33 @@ struct StagedLoad {
     due: i64,
     frame: *const u8,
     len: usize,
+    /// A direct upload held for its set_effect ("fx_hold"), not the mesh's: its outcome
+    /// goes to DIRECT_DONE, and the mesh's stage / take / cancel never touch it.
+    direct: bool,
 }
 
 static mut STAGED: Option<StagedLoad> = None;
 /// The applied staged frame, its length, its outcome (1 loaded, 2 refused) and deck,
 /// until taken.
 static mut STAGED_DONE: Option<(*const u8, usize, u8, u8)> = None;
+/// As STAGED_DONE, for a direct held load (lm_fx_direct_take).
+static mut DIRECT_DONE: Option<(*const u8, usize, u8, u8)> = None;
+/// A held direct load waits for its set_effect: due never, until one names it.
+const HELD: i64 = i64::MAX;
+/// When the direct load was held (lm_fx_direct_expire drops it after a while).
+static mut DIRECT_HELD_AT: i64 = 0;
+
+unsafe fn done_slot(direct: bool) -> *mut Option<(*const u8, usize, u8, u8)> {
+    if direct {
+        addr_of_mut!(DIRECT_DONE)
+    } else {
+        addr_of_mut!(STAGED_DONE)
+    }
+}
 
 unsafe fn staged_due(now_ms: i64) -> u32 {
     match *addr_of!(STAGED) {
-        Some(s) if s.due <= now_ms && (*addr_of!(STAGED_DONE)).is_none() => SCHED_STAGED_DUE,
+        Some(s) if s.due <= now_ms && (*done_slot(s.direct)).is_none() => SCHED_STAGED_DUE,
         _ => 0,
     }
 }
@@ -2378,6 +2587,25 @@ unsafe fn staged_due(now_ms: i64) -> u32 {
 #[no_mangle]
 pub unsafe extern "C" fn lm_fx_staged_apply() -> u32 {
     let Some(s) = (*addr_of_mut!(STAGED)).take() else { return 0 };
+    apply_staged(s)
+}
+
+/// Set by start_held: lm_player_handle loads the held frame once sched_intercept returns
+/// (its set_effect had no time, or its time has passed), in its own frame as any upload's
+/// load (loopTask's stack bound), not on top of sched_intercept's.
+static mut HELD_LOAD_NOW: bool = false;
+
+/// The held frame lm_player_handle just loaded (`ok`: it loaded): its outcome, for loopTask.
+#[inline(never)]
+unsafe fn held_done(s: StagedLoad, ok: bool) {
+    let d = match client_arm(core::slice::from_raw_parts(s.frame, s.len)) {
+        Some(CArm::SubmitEffect(m)) => deck_index(m.deck()) as u8,
+        _ => 0,
+    };
+    *done_slot(s.direct) = Some((s.frame, s.len, if ok { 1 } else { 2 }, d));
+}
+
+unsafe fn apply_staged(s: StagedLoad) -> u32 {
     // The loopTask's persist step reads these after its own dispatches: keep them.
     let (deck_was, store_was) = (FX_LAST_DECK, effect_store::LAST_WAS_STORE);
     let r = handle_submit_effect(core::slice::from_raw_parts(s.frame, s.len));
@@ -2388,8 +2616,11 @@ pub unsafe extern "C" fn lm_fx_staged_apply() -> u32 {
         Some(CArm::SubmitEffect(m)) => deck_index(m.deck()) as u8,
         _ => 0,
     };
-    STAGED_DONE = Some((s.frame, s.len, if ok { 1 } else { 2 }, d));
-    SCHED_APPLIED | SCHED_LOADED
+    *done_slot(s.direct) = Some((s.frame, s.len, if ok { 1 } else { 2 }, d));
+    // What lm_sched_apply held back for this load: its start values, after it.
+    let mut bits = SCHED_APPLIED | SCHED_LOADED;
+    (*addr_of_mut!(SCHED)).pop_due(sched_ffi::frame_ms(), |f| bits |= sched_apply_frame(f));
+    bits
 }
 
 /// Stage `frame` (a submit_effect, `len` bytes, kept valid by the caller until it is
@@ -2409,11 +2640,16 @@ pub unsafe extern "C" fn lm_fx_stage(frame: *const u8, len: usize, apply_at_ms: 
         Some(CArm::SubmitEffect(m)) if !m.store() => {}
         _ => return -1,
     }
+    // A direct upload held for its start ("fx_hold") is the bridge's: refused, as a
+    // load the render task can't take now (the mesh then loads it on its control path).
+    if matches!(*addr_of!(STAGED), Some(s) if s.direct) {
+        return -1;
+    }
     let Some(due) = apply_due(Some(apply_at_ms), player().time_base_ms(), now_ms) else { return 0 };
     if !replaced.is_null() {
         *replaced = (*addr_of!(STAGED)).map_or(core::ptr::null(), |s| s.frame);
     }
-    STAGED = Some(StagedLoad { due, frame, len });
+    STAGED = Some(StagedLoad { due, frame, len, direct: false });
     1
 }
 
@@ -2438,7 +2674,169 @@ pub unsafe extern "C" fn lm_fx_staged_take(frame: *mut *const u8, len: *mut usiz
 /// Under the player mutex.
 #[no_mangle]
 pub unsafe extern "C" fn lm_fx_stage_cancel() -> *const u8 {
-    (*addr_of_mut!(STAGED)).take().map_or(core::ptr::null(), |s| s.frame)
+    match *addr_of!(STAGED) {
+        Some(s) if !s.direct => {
+            STAGED = None;
+            s.frame
+        }
+        _ => core::ptr::null(),
+    }
+}
+
+// A direct upload held to load on a given frame (feature "fx_hold", D-680): several
+// standalone players load an effect onto the deck that shows, on one frame, with the
+// running effect playing until then. submit_effect{hold} is checked as a load would be
+// and its frame kept (a copy the transport made, which also carries the stack the load
+// runs on: main.cpp); a set_effect naming it (same effect_id and deck) marks it due on
+// its apply_at_ms frame, and the render task loads it as a mesh share's staged load
+// (lm_fx_staged_apply). loopTask then takes the outcome (lm_fx_direct_take), persists a
+// deck-A load and frees the copy.
+
+/// Whether `frame` is a submit_effect to hold (the transport copies it for
+/// [`lm_fx_hold`] instead of dispatching it).
+///
+/// # Safety
+/// `frame` valid for `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn lm_fx_is_hold(frame: *const u8, len: usize) -> u32 {
+    if frame.is_null() || len == 0 || envelope_arm(core::slice::from_raw_parts(frame, len)) != Some(ARM_SUBMIT_EFFECT) {
+        return 0;
+    }
+    matches!(client_arm(core::slice::from_raw_parts(frame, len)), Some(CArm::SubmitEffect(m)) if m.hold()) as u32
+}
+
+/// Hold the submit_effect{hold} `frame` (the caller's copy, null: no room for one) for its
+/// set_effect. The reply goes into `out` (its length; -2 too small). `*kept` = 1: the
+/// frame is held, keep it valid until it comes back from [`lm_fx_direct_take`] /
+/// [`lm_fx_direct_expire`] (or as a later hold's `*replaced`); 0: free it. `*replaced`:
+/// an earlier held frame this one replaces (free it), or null.
+///
+/// # Safety
+/// Under the player mutex; `frame` valid for `len` bytes, the rest valid.
+#[no_mangle]
+pub unsafe extern "C" fn lm_fx_hold(
+    frame: *const u8,
+    len: usize,
+    now_ms: i64,
+    out: *mut u8,
+    out_cap: usize,
+    kept: *mut u32,
+    replaced: *mut *const u8,
+) -> i32 {
+    *kept = 0;
+    *replaced = core::ptr::null();
+    let reply = match hold_frame(frame, len, now_ms, replaced) {
+        Ok(id) => {
+            *kept = 1;
+            let mut r = pb::ResultReady::default();
+            let _ = r.r#map_id.push_str(id);
+            pb::ServerMessage { r#msg: Some(pb::ServerMessage_::Msg::ResultReady(r)) }
+        }
+        Err((code, msg)) => fx_error(code, msg),
+    };
+    encode_reply(&reply, out, out_cap)
+}
+
+unsafe fn hold_frame(
+    frame: *const u8,
+    len: usize,
+    now_ms: i64,
+    replaced: *mut *const u8,
+) -> Result<&'static str, (&'static str, &'static str)> {
+    if frame.is_null() || len == 0 {
+        return Err(("no_memory", "no room to hold the effect"));
+    }
+    let f = core::slice::from_raw_parts(frame, len);
+    let Some(CArm::SubmitEffect(m)) = client_arm(f) else { return Err(("bad_fxb", "submit_effect is malformed")) };
+    if m.power_slot() != 0 {
+        return Err(("bad_fxb", "a held load is a deck load"));
+    }
+    match lm_fx_check_effect(frame, len) {
+        0 => {}
+        2 => return Err(("effect_too_large", "effect too large")),
+        _ => return Err(("bad_fxb", "effect does not parse")),
+    }
+    match *addr_of!(STAGED) {
+        Some(s) if !s.direct => return Err(("busy", "a shared effect is staged")),
+        Some(s) => *replaced = s.frame,
+        None => {}
+    }
+    STAGED = Some(StagedLoad { due: HELD, frame, len, direct: true });
+    DIRECT_HELD_AT = now_ms;
+    let id = if pbview::has_field(m.as_bytes(), pv::SubmitEffectView::FIELD_EFFECT_ID) { m.effect_id() } else { "" };
+    // The id borrows the held frame, which outlives the reply's encoding.
+    Ok(core::mem::transmute::<&str, &'static str>(id))
+}
+
+/// A set_effect naming the held direct load (its effect_id and deck): it is due at
+/// `due` (the set_effect's frame), or loads now (None: no time, or it has passed; on this
+/// dispatch's stack, as any upload, so what follows the reply lands on it). The reply is
+/// the set_effect's. None: no such load.
+unsafe fn start_held(m: &pv::SetEffectView<'_>, due: Option<i64>, out: *mut u8, out_cap: usize) -> Option<i32> {
+    let s = (*addr_of_mut!(STAGED)).as_mut()?;
+    if !s.direct || s.due != HELD {
+        return None;
+    }
+    let Some(CArm::SubmitEffect(h)) = client_arm(core::slice::from_raw_parts(s.frame, s.len)) else { return None };
+    let hid = if pbview::has_field(h.as_bytes(), pv::SubmitEffectView::FIELD_EFFECT_ID) { h.effect_id() } else { "" };
+    if hid != m.effect_id() || deck_index(h.deck()) != deck_index(m.deck()) {
+        return None;
+    }
+    match due {
+        Some(due) => s.due = due,
+        None => {
+            // Loaded by lm_player_handle right after this returns, under the same lock.
+            s.due = i64::MIN / 2;
+            HELD_LOAD_NOW = true;
+        }
+    }
+    FX_LAST_DECK = deck_index(m.deck()) as u32;
+    Some(encode_reply(&player().playback_reply(), out, out_cap))
+}
+
+/// The held direct frame the render task is about to load (the transport runs the load
+/// on the stack that came with it), or null when the staged load is the mesh's or none.
+///
+/// # Safety
+/// Under the player mutex.
+#[no_mangle]
+pub unsafe extern "C" fn lm_fx_direct_pending() -> *const u8 {
+    match *addr_of!(STAGED) {
+        Some(s) if s.direct => s.frame,
+        _ => core::ptr::null(),
+    }
+}
+
+/// The direct held load the render task did (or refused): the frame in `*frame` (free it
+/// after), `*persist` = 1 when it loaded onto deck A and activated (persist it as a
+/// deck-A upload); 1 loaded, 2 refused, 0 none done.
+///
+/// # Safety
+/// Under the player mutex; the out pointers valid.
+#[no_mangle]
+pub unsafe extern "C" fn lm_fx_direct_take(frame: *mut *const u8, len: *mut usize, persist: *mut u32) -> u32 {
+    let Some((f, n, r, d)) = (*addr_of_mut!(DIRECT_DONE)).take() else { return 0 };
+    *frame = f;
+    *len = n;
+    let act = matches!(client_arm(core::slice::from_raw_parts(f, n)), Some(CArm::SubmitEffect(m)) if m.activate());
+    *persist = (r == 1 && d == 0 && act) as u32;
+    r as u32
+}
+
+/// Drop a held direct load no set_effect named within `max_ms` (the bridge went away):
+/// its frame (free it), or null.
+///
+/// # Safety
+/// Under the player mutex.
+#[no_mangle]
+pub unsafe extern "C" fn lm_fx_direct_expire(now_ms: i64, max_ms: i64) -> *const u8 {
+    match *addr_of!(STAGED) {
+        Some(s) if s.direct && s.due == HELD && now_ms - DIRECT_HELD_AT > max_ms => {
+            STAGED = None;
+            s.frame
+        }
+        _ => core::ptr::null(),
+    }
 }
 
 /// Check a submit_effect frame a mesh share is about to distribute, as the load would
@@ -2717,6 +3115,10 @@ unsafe fn handle_map_upload<R: PbRead<Error = Infallible>>(
     total: usize,
 ) -> pb::ServerMessage {
     *addr_of_mut!(MAP_META) = None;
+    // A new map drops the groups (D-704): they name LED ids of the old one. So do the
+    // group modules; the decks keep their lanes, STALE (gm.rs).
+    groups_forget();
+    gm::groups_changed();
     reset_topo_cache();
     FX_UV_READY = false; // positions changed → uv bounds stale
     FX_ROOM_READY = false; // ...and so are the room-frame positions
@@ -2790,6 +3192,126 @@ unsafe fn handle_topology_upload<R: PbRead<Error = Infallible>>(
             arena_mut().reset();
             upload_error(e)
         }
+    }
+}
+
+// -- LED groups (docs/design/led-groups.md §2.6) ------------------------------
+
+/// The C++ hook that reads the stored groups file (main.cpp kGroupsPath): `cap`
+/// bytes from byte `file_off` of it into `out`. Returns the bytes read (< 0 on an
+/// error). The host builds keep the file in RAM instead (`host_store`).
+#[cfg(not(feature = "host_store"))]
+extern "C" {
+    fn lm_groups_read(file_off: u32, out: *mut u8, cap: usize) -> i32;
+}
+
+/// The host builds' groups "file": the last accepted submit_groups frame.
+#[cfg(feature = "host_store")]
+const HOST_GROUPS_CAP: usize = groups::MAX_ENCODED + 32;
+#[cfg(feature = "host_store")]
+static mut HOST_GROUPS: [u8; HOST_GROUPS_CAP] = [0; HOST_GROUPS_CAP];
+#[cfg(feature = "host_store")]
+static mut HOST_GROUPS_LEN: usize = 0;
+
+#[cfg(feature = "host_store")]
+unsafe fn lm_groups_read(file_off: u32, out: *mut u8, cap: usize) -> i32 {
+    let file = &(*addr_of!(HOST_GROUPS))[..HOST_GROUPS_LEN];
+    let off = (file_off as usize).min(file.len());
+    let n = (file.len() - off).min(cap);
+    core::ptr::copy_nonoverlapping(file.as_ptr().add(off), out, n);
+    n as i32
+}
+
+/// Drop the stored groups (a new map, a clear, or a failed persist).
+unsafe fn groups_forget() {
+    HAS_GROUPS = false;
+    GROUPS_HASH = 0;
+    GROUPS_BODY = (0, 0);
+    #[cfg(feature = "host_store")]
+    {
+        HOST_GROUPS_LEN = 0;
+    }
+}
+
+/// Whether groups are stored (main.cpp: after a submit_groups that answered
+/// result_ready, false means it was a clear, so the file goes).
+///
+/// # Safety
+/// Loop task only, after `lm_player_handle`.
+#[no_mangle]
+pub unsafe extern "C" fn lm_groups_stored() -> bool {
+    HAS_GROUPS
+}
+
+/// main.cpp could not persist the groups it was just sent: forget them, so
+/// get_stored_map never echoes a file that is not there.
+///
+/// # Safety
+/// Loop task only.
+#[no_mangle]
+pub unsafe extern "C" fn lm_groups_forget() {
+    groups_forget();
+    gm::groups_changed();
+}
+
+/// The stored groups' hash (0 = none): what get_stored_map reports as groups_hash.
+///
+/// # Safety
+/// Loop task only.
+#[no_mangle]
+pub unsafe extern "C" fn lm_groups_hash() -> u32 {
+    if HAS_GROUPS {
+        GROUPS_HASH
+    } else {
+        0
+    }
+}
+
+/// submit_groups (feature "led_groups"): check the `LedGroups` body in place
+/// against the stored map ([`groups::check_groups`]) and remember where it sits in
+/// the frame; main.cpp persists the frame verbatim (it is the file the body is read
+/// back from) and deletes the stored group modules. `clear` drops the groups. Reply
+/// result_ready{map_id}, or error no_map / map_mismatch / bad_groups /
+/// groups_too_large (the stored groups are kept on an error).
+unsafe fn handle_submit_groups(frame: &[u8]) -> pb::ServerMessage {
+    let v = match groups::parse_submit_groups(frame) {
+        Ok(Some(v)) => v,
+        _ => return dump_error("bad_groups", "malformed submit_groups"),
+    };
+    let map = (*addr_of!(MAP_META)).as_ref().map(|(id, c)| (id.clone(), *c));
+    let mut r = pb::ResultReady::default();
+    if v.clear {
+        groups_forget();
+        gm::groups_changed();
+        if let Some((id, _)) = map {
+            let _ = r.r#map_id.push_str(id.as_str());
+        }
+        return pb::ServerMessage { r#msg: Some(pb::ServerMessage_::Msg::ResultReady(r)) };
+    }
+    let Some((map_id, led_count)) = map else {
+        return dump_error("no_map", "store a map before its groups");
+    };
+    let body = &frame[v.body_off..v.body_off + v.body_len];
+    match groups::check_groups(body, led_count, map_id.as_str()) {
+        Ok(info) => {
+            #[cfg(feature = "host_store")]
+            {
+                if frame.len() > HOST_GROUPS_CAP {
+                    return dump_error("groups_too_large", "the groups are over 4096 bytes");
+                }
+                (*addr_of_mut!(HOST_GROUPS))[..frame.len()].copy_from_slice(frame);
+                HOST_GROUPS_LEN = frame.len();
+            }
+            HAS_GROUPS = true;
+            GROUPS_HASH = info.hash;
+            GROUPS_BODY = (v.body_off as u32, v.body_len as u32);
+            // The modules go; loaded decks keep their lanes (STALE) until a module for
+            // these groups arrives (docs/design/led-groups.md §3.7).
+            gm::groups_changed();
+            let _ = r.r#map_id.push_str(map_id.as_str());
+            pb::ServerMessage { r#msg: Some(pb::ServerMessage_::Msg::ResultReady(r)) }
+        }
+        Err(e) => dump_error(e.code(), e.message()),
     }
 }
 
@@ -2875,7 +3397,15 @@ unsafe fn handle_get_stored_map(frame: &[u8], out: *mut u8, out_cap: usize) -> i
         segments: g.segments,
         assoc_each: &assoc_each,
     });
-    let total = dump::bundle_len_src(&msrc, tsrc.as_ref());
+    // The LED groups: read out of the stored frame (flash) only for the part of
+    // the window they cover.
+    let (g_off, g_len) = GROUPS_BODY;
+    let groups_read = |off: usize, buf: &mut [u8]| -> usize {
+        let n = lm_groups_read(g_off + off as u32, buf.as_mut_ptr(), buf.len());
+        n.max(0) as usize
+    };
+    let gsrc = HAS_GROUPS.then(|| dump::GroupsSrc { len: g_len as usize, read: &groups_read });
+    let total = dump::bundle_len_src(&msrc, tsrc.as_ref(), gsrc.as_ref());
     // Bound the chunk by the reply field capacity (StoredMapChunk.data).
     let cap = max_len.min(1024);
     let mut chunk = [0u8; 1024];
@@ -2883,6 +3413,7 @@ unsafe fn handle_get_stored_map(frame: &[u8], out: *mut u8, out_cap: usize) -> i
         dump::encode_bundle_window_src(
             &msrc,
             tsrc.as_ref(),
+            gsrc.as_ref(),
             offset,
             &mut chunk[..cap],
         )
@@ -2890,9 +3421,11 @@ unsafe fn handle_get_stored_map(frame: &[u8], out: *mut u8, out_cap: usize) -> i
         0
     };
     let has_topo = geom.is_some();
+    let groups_hash = if HAS_GROUPS { GROUPS_HASH } else { 0 };
 
     // ServerMessage{ stored_map_chunk=15 { total_len=1, offset=2, data=3,
-    // has_topology=4 } }. Proto3 implicit presence: omit fields at default.
+    // has_topology=4, has_groups=5, groups_hash=6 (fixed32) } }. Proto3 implicit
+    // presence: omit fields at default.
     let mut inner_len = 0usize;
     if total > 0 {
         inner_len += 1 + varint_len(total as u64);
@@ -2905,6 +3438,12 @@ unsafe fn handle_get_stored_map(frame: &[u8], out: *mut u8, out_cap: usize) -> i
     }
     if has_topo {
         inner_len += 2;
+    }
+    if HAS_GROUPS {
+        inner_len += 2;
+    }
+    if groups_hash != 0 {
+        inner_len += 5;
     }
     let need = 1 + varint_len(inner_len as u64) + inner_len;
     if need > out_cap {
@@ -2937,6 +3476,18 @@ unsafe fn handle_get_stored_map(frame: &[u8], out: *mut u8, out_cap: usize) -> i
         p += 1;
         ob[p] = 1;
         p += 1;
+    }
+    if HAS_GROUPS {
+        ob[p] = 5 << 3;
+        p += 1;
+        ob[p] = 1;
+        p += 1;
+    }
+    if groups_hash != 0 {
+        ob[p] = (6 << 3) | 5;
+        p += 1;
+        ob[p..p + 4].copy_from_slice(&groups_hash.to_le_bytes());
+        p += 4;
     }
     p as i32
 }
@@ -3153,6 +3704,8 @@ const ARM_GET_WIFI_POLICY: u32 = 91;
 /// The protocol features this firmware serves: welcome.features and the agent
 /// manifest's protocol.features (/.well-known/splanc.json), so a client needn't
 /// infer them from fw_version.
+// The host player (`lm_host_player`) lists its own set instead.
+#[cfg_attr(lm_host_player, allow(unused_macros))]
 macro_rules! features {
     ($($extra:literal),*) => { &[
         "effects",
@@ -3216,22 +3769,90 @@ macro_rules! features {
         // Wall-clock schedules (docs/design/schedule.md): set / delete / get_schedule ->
         // schedule_state, sunrise / sunset from set_clock_config's location.
         "schedule",
+        // set_crossfade{duration_ms, curve}: a glide the device advances every frame
+        // (sched_ffi::start_xf_ramp), on the shared time base with apply_at_ms.
+        "xf_ramp",
+        // set_uniforms{effect_id}: values for that effect only; a scheduled one due with
+        // a staged load (a mesh share's timed switch) lands right after it.
+        "fx_values_for",
+        // LED groups (docs/design/led-groups.md): submit_groups stores a fixture's
+        // groups next to its map; get_stored_map echoes them (MappingBundle.groups,
+        // StoredMapChunk.has_groups / groups_hash).
+        "led_groups",
+        // ...and links effects that query them: submit_module stores a group module and
+        // binds it to the loaded decks; format-6 cores link on load (gm.rs).
+        "fx_link",
         $($extra),*
     ] };
 }
 
-#[cfg(not(any(lm_ota_inapp, lm_mesh)))]
+#[cfg(not(any(lm_ota_inapp, lm_mesh, lm_host_player)))]
 pub const FEATURES: &[&str] = features!();
 /// The C6 players carry the mesh (off by default; mesh_ffi.rs) and answer its arms
 /// (`mesh_send` / `get_mesh` -> `mesh`, mesh M5; mesh_gw.rs): the app shows its mesh UI only
 /// to players that say so. Players without it (the P4, the C3, firmware before the mesh)
-/// answer those arms with an error.
+/// answer those arms with an error. "mesh_cue": a gateway takes `mesh_send{hold}` (an
+/// effect share's fetch alone, nothing loads) and `mesh_send{apply_at_ms}` (the switch at
+/// the caller's show-clock time), mesh_blob.rs; older gateways ignore both fields.
+/// "fx_hold": submit_effect{hold}, then a set_effect naming it loads it on that
+/// set_effect's frame (lm_fx_hold; the C6 netstack's dispatch, main.cpp).
 #[cfg(all(lm_mesh, not(lm_ota_inapp)))]
-pub const FEATURES: &[&str] = features!("mesh");
+pub const FEATURES: &[&str] = features!("mesh", "mesh_cue", "fx_hold");
 /// The ESP32-P4 player (docs/design/p4-c6-split.md §5.1) takes its update in the app
 /// itself, through the C6 front end: no restart into a loader before the transfer.
+///
+/// It also runs wide effects ("fx_wide"): 512 state and uniform slots (`.fxb` format
+/// 3) and up to 16 KiB of bytecode (led_caps.bzl), so a host compiles for it with
+/// fx_compiler `Limits::WIDE`. The C6 keeps 128 / 4 KiB and doesn't say it.
+/// "ota_pipeline": its C6 front end's big TCP windows take several OTA chunks in
+/// flight (the client keeps 4 out; into a standalone C6's 4 KB window they just queue).
+/// "ota_deflate": it inflates compressed chunks (ota_chunk.inflated_len; the ROM's tinfl).
 #[cfg(lm_ota_inapp)]
-pub const FEATURES: &[&str] = features!("ota_inapp");
+pub const FEATURES: &[&str] = features!("ota_inapp", "fx_wide", "ota_pipeline", "ota_deflate");
+#[cfg(lm_ota_inapp)]
+const _: () = assert!(
+    ledmapper_fx_vm::MAX_UNIFORM_SLOTS == 512 && ledmapper_fx_vm::MAX_STATE == 512 && FX_MAX_BYTES >= 16 * 1024,
+    "the P4 says fx_wide: its VM must be built with fx_wide and its effect buffer 16 KiB"
+);
+/// The desktop host player (`//pi/player_rs:player_host --engine firmware`, via
+/// `:player_ffi_host_player`) runs this effects layer over network LED outputs.
+/// Its render loop (pi/player_rs/src/firmware_fx.rs) serves what it calls into:
+/// effects + decks + crossfade + keypoints + textures, the stored map, the
+/// pattern / counting probe, time_base and apply_at. The loop task's services
+/// (power, kiosk, schedules, the wall clock, the effect store, the FX debugger,
+/// the live mailbox) have no driver there, so they are not advertised.
+#[cfg(lm_host_player)]
+pub const FEATURES: &[&str] = &[
+    "effects",
+    "perf",
+    "textures",
+    "stored_map",
+    "uniform_commit",
+    "list_effects",
+    "fixture_pose",
+    "time_base",
+    "decks",
+    "crossfade",
+    "keypoints",
+    "tls_info",
+    "fps",
+    "sensors",
+    "drivers",
+    "imu_extrinsic",
+    "capture_profile",
+    "ota",
+    "group_capture",
+    "texture_ack",
+    "wifi_policy",
+    "control_ack",
+    "apply_at",
+    "hue_stagger_pilot",
+    "stride_rolling",
+    // LED groups: kept in RAM here (host_store), echoed in get_stored_map; group
+    // modules kept in RAM too and linked (gm.rs).
+    "led_groups",
+    "fx_link",
+];
 
 /// Read a base-128 varint at `buf[*o..]`, advancing `*o`. None on truncation.
 /// (The set_texture RLE payload's run lengths; protobuf fields go through
@@ -3842,6 +4463,17 @@ unsafe fn note_set_uniforms(frame: &[u8]) {
 unsafe fn apply_set_uniforms(frame: &[u8]) {
     if let Some(CArm::SetUniforms(m)) = client_arm(frame) {
         let d = deck_index(m.deck());
+        // For one effect only ("fx_values_for"): never onto another (a late member's
+        // outgoing effect, before the incoming one loaded).
+        let only = m.effect_id();
+        if !only.is_empty() {
+            let running = deck(d).and_then(|p| (*p).id.get(..(*p).id_len));
+            let ok = running == Some(only.as_bytes());
+            note_values_for(ok, d, only.as_bytes(), running.unwrap_or(&[]), m.values().count());
+            if !ok {
+                return;
+            }
+        }
         if let Some(p) = deck(d) {
             (*p).morph.cancel();
         }
@@ -3859,6 +4491,70 @@ unsafe fn apply_set_uniforms(frame: &[u8]) {
             }
         }
     }
+}
+
+/// The last start-values outcome (set_uniforms{effect_id}, "fx_values_for"), noted on the
+/// render task and logged by the loop task ([`lm_fx_values_line`]).
+struct ValuesNote {
+    /// 0 none waiting, 1 applied, 2 dropped (the deck runs another effect).
+    what: u8,
+    deck: u8,
+    n: u8,
+    /// A staged load was still pending when they were dropped (they came before it).
+    staged_pending: bool,
+    want: [u8; 24],
+    want_len: u8,
+    running: [u8; 24],
+    running_len: u8,
+}
+
+static mut VALUES_NOTE: ValuesNote =
+    ValuesNote { what: 0, deck: 0, n: 0, staged_pending: false, want: [0; 24], want_len: 0, running: [0; 24], running_len: 0 };
+
+unsafe fn note_values_for(ok: bool, deck: usize, want: &[u8], running: &[u8], n: usize) {
+    let v = &mut *addr_of_mut!(VALUES_NOTE);
+    v.what = if ok { 1 } else { 2 };
+    v.deck = deck as u8;
+    v.n = n.min(255) as u8;
+    v.staged_pending = (*addr_of!(STAGED)).is_some_and(|s| !s.direct);
+    let w = want.len().min(v.want.len());
+    v.want[..w].copy_from_slice(&want[..w]);
+    v.want_len = w as u8;
+    let r = running.len().min(v.running.len());
+    v.running[..r].copy_from_slice(&running[..r]);
+    v.running_len = r as u8;
+}
+
+/// The last start-values outcome as one `[fx]` line (NUL-terminated) into `out`, once;
+/// 0 when there is none. `[fx] start values for "cue1" applied deck=0 n=1`, or
+/// `[fx] start values for "cue1" dropped: deck 0 runs "storm7" (staged load pending)`.
+///
+/// # Safety
+/// `out` writable for `cap` bytes. Loop task, under the player mutex.
+#[no_mangle]
+pub unsafe extern "C" fn lm_fx_values_line(out: *mut u8, cap: usize) -> usize {
+    use core::fmt::Write;
+    let v = &mut *addr_of_mut!(VALUES_NOTE);
+    if v.what == 0 || out.is_null() || cap == 0 {
+        return 0;
+    }
+    let mut l = crate::clock_ffi::Line { buf: core::slice::from_raw_parts_mut(out, cap), n: 0 };
+    let want = core::str::from_utf8(&v.want[..v.want_len as usize]).unwrap_or("?");
+    let running = core::str::from_utf8(&v.running[..v.running_len as usize]).unwrap_or("?");
+    let _ = if v.what == 1 {
+        write!(l, "[fx] start values for \"{want}\" applied deck={} n={}", v.deck, v.n)
+    } else {
+        write!(
+            l,
+            "[fx] start values for \"{want}\" dropped: deck {} runs \"{running}\"{}",
+            v.deck,
+            if v.staged_pending { " (staged load pending)" } else { "" }
+        )
+    };
+    v.what = 0;
+    let n = l.n;
+    l.buf[n] = 0;
+    n
 }
 
 /// A protobuf writer over the reply buffer that can also just count (for the
@@ -4112,6 +4808,11 @@ unsafe fn handle_list_effects() -> pb::ServerMessage {
         e.r#fxb_bytes = (*p).len as u32;
         e.r#active = (*p).active;
         e.r#deck = d as u32;
+        // LED groups: the core's import table, the bound module and the link state.
+        let l = (*p).link;
+        e.r#import_hash = l.import_hash;
+        e.r#module_hash = l.module_hash;
+        e.r#link = pb::FxLinkState(l.state() as i32);
         let _ = list.r#effects.push(e);
     }
     pb::ServerMessage { r#msg: Some(pb::ServerMessage_::Msg::EffectList(list)) }
@@ -4998,12 +5699,56 @@ pub unsafe extern "C" fn lm_time_base_put(epoch_ms: i64, set: bool, shift_ms: i6
     player().set_time_base_ms(if set { Some(epoch_ms) } else { None });
     if shift_ms != 0 {
         (*addr_of_mut!(SCHED)).shift(shift_ms);
+        xf_glide_shift(shift_ms);
+        // The staged effect load moves with them: its start values (set_uniforms{effect_id})
+        // wait in SCHED for the load's frame by due time, so a load left on the old base
+        // let a 1 ms slew pop them a frame boundary BEFORE the load, onto the outgoing
+        // effect, which drops them (mesh_effect's cue: one member kept its defaults).
+        if let Some(s) = (*addr_of_mut!(STAGED)).as_mut() {
+            if s.due != HELD {
+                s.due = s.due.saturating_add(shift_ms);
+            }
+        }
     }
 }
 
 /// The previous effect frame's `now - epoch` (ms, >= 0) under the shared time base,
 /// for update()'s dt ([`lm_fx_clock`]); None off the time base.
 static mut FX_TB_PREV_SINCE: Option<i64> = None;
+
+/// This frame's `Frame::ticks` (D-684), set by [`lm_fx_clock`]: on the time base
+/// [`time_base_ticks`] of `now - epoch`; off it the running (wrapping) sum of the
+/// local dt ticks. Either way its change from one frame to the next is the
+/// frame's `dt_fix` while the clock runs on, which is what `phase_sync()` checks.
+static mut FX_CLOCK_TICKS: u32 = 0;
+
+/// The shared time base's elapsed time `since_ms` (= now - epoch) as whole
+/// Q16.16 ticks, wrapping at 2^32 (every 65536 s, ~18.2 h): the tick count whose
+/// differences are [`time_base_frame`]'s dt, and 0 before the epoch (time is
+/// held at 0 there). `phase_sync()` seeds a phase from it (D-684); the wrap is
+/// invisible to it because a wrapping 32-bit product only depends on its
+/// factors mod 2^32.
+pub fn time_base_ticks(since_ms: i64) -> u32 {
+    if since_ms <= 0 {
+        return 0;
+    }
+    ((since_ms as i128) << 16).div_euclid(1000) as u32
+}
+
+/// Off the time base: the sub-tick remainder of the local frame periods so far, in
+/// 1/1000 of a Q16.16 tick ([`local_dt_ticks`]).
+static mut FX_LOCAL_TICK_REM: u32 = 0;
+
+/// update()'s dt off the shared time base, as whole Q16.16 ticks (2^-16 s): the
+/// frame's `wall_dt_ms` plus the remainder `rem` carried from earlier frames, so
+/// the ticks sum to the local elapsed ms exactly (like [`time_base_frame`]'s on
+/// the time base). A plain `ms / 1000` loses its sub-tick part in `dt_fix` every
+/// frame, which an exact `phase_step()` phase would then integrate (D-678).
+/// Returns (ticks, new remainder).
+pub fn local_dt_ticks(wall_dt_ms: u32, rem: u32) -> (u32, u32) {
+    let x = wall_dt_ms as u64 * 65_536 + rem as u64;
+    ((x / 1000) as u32, (x % 1000) as u32)
+}
 
 /// A shared-time-base frame whose `now - epoch` moved further than its wall-clock
 /// frame period plus this (ms) is a re-align, not elapsed time: update() gets the
@@ -5056,8 +5801,9 @@ pub fn time_base_frame(prev_since_ms: Option<i64>, since_ms: i64, wall_dt_ms: u3
 
 /// The render loop's effect clock on the shared time base: when one is set,
 /// overwrite `*time_s` / `*dt_s` with [`time_base_frame`] (now = millis(),
-/// `wall_dt_ms` = this frame's measured period) and return true; else leave
-/// them (the local clock) and return false.
+/// `wall_dt_ms` = this frame's measured period) and return true; else keep the
+/// local clock's `*time_s`, set `*dt_s` to `wall_dt_ms` as whole Q16.16 ticks
+/// ([`local_dt_ticks`]) and return false.
 ///
 /// # Safety
 /// Render task, under the player mutex; `time_s` / `dt_s` writable.
@@ -5065,6 +5811,14 @@ pub fn time_base_frame(prev_since_ms: Option<i64>, since_ms: i64, wall_dt_ms: u3
 pub unsafe extern "C" fn lm_fx_clock(now_ms: i64, wall_dt_ms: u32, time_s: *mut f32, dt_s: *mut f32) -> bool {
     let Some(epoch) = player().time_base_ms() else {
         FX_TB_PREV_SINCE = None;
+        // The local clock: keep `time`, hand update() the frame period as whole
+        // ticks with the remainder carried (exact `dt_fix`).
+        if !dt_s.is_null() {
+            let (ticks, rem) = local_dt_ticks(wall_dt_ms, FX_LOCAL_TICK_REM);
+            FX_LOCAL_TICK_REM = rem;
+            FX_CLOCK_TICKS = FX_CLOCK_TICKS.wrapping_add(ticks);
+            *dt_s = ticks as f32 / 65536.0;
+        }
         return false;
     };
     if time_s.is_null() || dt_s.is_null() {
@@ -5073,6 +5827,7 @@ pub unsafe extern "C" fn lm_fx_clock(now_ms: i64, wall_dt_ms: u32, time_s: *mut 
     let since = now_ms - epoch;
     let (t, dt) = time_base_frame(FX_TB_PREV_SINCE, since, wall_dt_ms);
     FX_TB_PREV_SINCE = Some(since.max(0));
+    FX_CLOCK_TICKS = time_base_ticks(since);
     *time_s = t;
     *dt_s = dt;
     true
@@ -5379,26 +6134,39 @@ fn arena_need(prog: &Program) -> usize {
     (prog.arena_bytes(unsafe { fx_arena_leds() }) + 3) & !3
 }
 
-/// Bind deck `p`'s VM to its slice of FX_ARENA (no zeroing). The per-LED memo
-/// cache takes the largest group prefix (for FX_MEMO_LEDS LEDs) that fits in
-/// what the buffers' need leaves free, carved from the END of the slice; the
-/// buffers keep everything in front of it (all of the slice when there is no
-/// cache, exactly as before). (Re)binding the cache empties it.
+/// Bind deck `p`'s VM to its slice of FX_ARENA (no zeroing), keeping its link region.
 unsafe fn bind_arena(p: *mut DeckState) {
+    bind_arena_src(p, None);
+}
+
+/// Bind deck `p`'s VM to its slice of FX_ARENA (no zeroing). The slice is
+/// `[buffers][link region][memo cache]`: the buffers' need first; then the LED-groups
+/// link region (gm.rs), baked from `src` when given, else kept (moved if the buffers'
+/// end moved); then the per-LED memo cache takes the largest group prefix (for
+/// FX_MEMO_LEDS LEDs) that fits in what is left, carved from the END of the slice. With
+/// no link region the buffers keep everything in front of the cache (all of the slice
+/// when there is no cache, exactly as before). (Re)binding the cache empties it.
+unsafe fn bind_arena_src(p: *mut DeckState, src: Option<gm::Src<'_>>) {
     let (o, n) = ((*p).arena_off, (*p).arena_len);
-    let arena = &mut *addr_of_mut!(FX_ARENA);
-    let bytes = &(*p).bytes[..(*p).len];
-    let (need, words) = match Program::parse(bytes) {
-        Ok(pr) => {
-            let need = arena_need(&pr).min(n);
-            (need, pr.led_cache_fit(FX_MEMO_LEDS, n - need))
+    let bytes = core::slice::from_raw_parts((*p).bytes.as_ptr(), (*p).len);
+    let pr = Program::parse(bytes).ok();
+    let need = pr.as_ref().map_or(n, |pr| arena_need(pr).min(n));
+    if pr.is_some() {
+        match src {
+            Some(s) => gm::bake(p, need, s),
+            None => gm::keep(p, need),
         }
-        Err(_) => (n, 0),
-    };
-    let m = ledmapper_fx_vm::led_cache_bytes(words, FX_MEMO_LEDS).min(n - need);
+    }
+    let l = (*p).link.len.min(n - need);
+    let free = n - need - l;
+    let words = pr.as_ref().map_or(0, |pr| pr.led_cache_fit(FX_MEMO_LEDS, free));
+    let m = ledmapper_fx_vm::led_cache_bytes(words, FX_MEMO_LEDS).min(free);
+    let arena = &mut *addr_of_mut!(FX_ARENA);
     if let Some(vm) = (*p).vm.as_mut() {
-        // Disjoint sub-slices: the VM never sees the cache as buffer memory.
-        let (bufs, tail) = arena[o..o + n].split_at_mut(n - m);
+        // Disjoint sub-slices: the VM never sees the link region or the cache as buffer
+        // memory.
+        let (front, tail) = arena[o..o + n].split_at_mut(n - m);
+        let bufs = if l > 0 { &mut front[..need] } else { front };
         vm.set_arena(bufs);
         vm.set_led_cache(tail, words, FX_MEMO_LEDS);
     }
@@ -5471,6 +6239,11 @@ unsafe fn fx_load(d: usize, src: &[u8]) -> Result<(), FxLoadError> {
         if a_need + need > FX_ARENA_BYTES {
             return Err(FxLoadError::ArenaFull);
         }
+        // LED groups: room for every lane of its imports (worst case), when it fits
+        // beside deck A's buffers; else it reserves without it and its slots fall back
+        // (live / default, reported PARTIAL; docs/design/led-groups.md §3.7).
+        let lanes = (ledmapper_fx_vm::link_bytes_all_lanes(&prog, None, gm::link_leds()) + 3) & !3;
+        let need = if a_need + need + lanes <= FX_ARENA_BYTES { need + lanes } else { need };
         // Deck B also takes up to half the spare arena for its per-LED memo
         // cache (deck A keeps the rest of the spare for its own).
         let spare = FX_ARENA_BYTES - a_need - need;
@@ -5524,7 +6297,10 @@ unsafe fn fx_load(d: usize, src: &[u8]) -> Result<(), FxLoadError> {
     (*p).arena_off = off;
     (*p).arena_len = alen;
     (&mut (*addr_of_mut!(FX_ARENA)))[off..off + alen].fill(0);
-    bind_arena(p);
+    // LED groups: a core with imports links here, from the stored module for its import
+    // hash (none: every slot at its default, NO_MODULE), before its first frame.
+    (*p).link = gm::DeckLink::EMPTY;
+    bind_arena_src(p, Some(gm::Src::Fetch));
     // D-500: state initial values + init() run here, at load (fresh state, uniforms
     // at their defaults), not lazily in the first update(): anything that writes the
     // state after the load (a mesh catch-up's `shared state` restore) then wins, and
@@ -5536,6 +6312,7 @@ unsafe fn fx_load(d: usize, src: &[u8]) -> Result<(), FxLoadError> {
             frame: FX_F_FRAME,
             led_count: FX_F_LEDS,
             time_fix: FX_F_TIME_FIX,
+            ticks: FX_F_TICKS,
             ..Default::default()
         };
         FX_DEADLINE.store(false, core::sync::atomic::Ordering::Relaxed);
@@ -5609,6 +6386,7 @@ unsafe fn fx_clear(d: usize) {
         DECK_A.prog = None;
         DECK_A.len = 0;
         DECK_A.active = false;
+        DECK_A.link = gm::DeckLink::EMPTY;
         (*addr_of_mut!(DECK_A.vm)).clear();
         DECK_A.hash = 0;
         DECK_A.id_len = 0;
@@ -5622,6 +6400,7 @@ unsafe fn fx_clear(d: usize) {
         (*p).vm.clear();
         (*p).prog = None;
         (*p).len = 0;
+        (*p).link = gm::DeckLink::EMPTY;
         FX_AUX_OWNER = AuxOwner::Free;
         DECK_A.arena_off = 0;
         DECK_A.arena_len = FX_ARENA_BYTES;
@@ -5877,9 +6656,38 @@ pub unsafe extern "C" fn lm_osc_post(data: *const u8, len: usize) -> u32 {
         return 0;
     }
     match osc_mailbox() {
-        Some(mb) => mb.post(core::slice::from_raw_parts(data, len)) as u32,
+        Some(mb) => {
+            let kept = mb.post(core::slice::from_raw_parts(data, len)) as u32;
+            OSC_RX = OSC_RX.wrapping_add(1);
+            OSC_POSTED = OSC_POSTED.wrapping_add(kept);
+            kept
+        }
         None => 0,
     }
+}
+
+/// The OSC mailbox's counters since boot, for the console: `out` gets rx (datagrams
+/// posted), posted (messages kept), coalesced, dropped (`osc::Mailbox`), drains
+/// (frames that applied something), fill_max (most entries waiting at one drain),
+/// capacity (entries). Returns false (all zero) before the mailbox is bound.
+///
+/// # Safety
+/// `out` must be valid for 7 writes; serialized with [`lm_osc_post`] / [`lm_osc_drain`].
+#[no_mangle]
+pub unsafe extern "C" fn lm_osc_stats(out: *mut u32) -> bool {
+    let o = core::slice::from_raw_parts_mut(out, 7);
+    o.fill(0);
+    let Some(mb) = osc_mailbox() else { return false };
+    o.copy_from_slice(&[
+        OSC_RX,
+        OSC_POSTED,
+        mb.coalesced,
+        mb.dropped,
+        OSC_DRAINS,
+        OSC_FILL_MAX,
+        OscMailbox::CAPACITY as u32,
+    ]);
+    true
 }
 
 /// Apply the OSC waiting in the mailbox to the visible deck's uniforms (at a frame
@@ -5890,9 +6698,12 @@ pub unsafe extern "C" fn lm_osc_post(data: *const u8, len: usize) -> u32 {
 #[no_mangle]
 pub unsafe extern "C" fn lm_osc_drain() -> u32 {
     let Some(mb) = osc_mailbox() else { return 0 };
-    if mb.is_empty() {
+    let fill = mb.len() as u32;
+    if fill == 0 {
         return 0;
     }
+    OSC_DRAINS = OSC_DRAINS.wrapping_add(1);
+    OSC_FILL_MAX = OSC_FILL_MAX.max(fill);
     if !lm_fx_active() {
         mb.clear();
         return 0;
@@ -5923,11 +6734,13 @@ pub unsafe extern "C" fn lm_fx_update(time_s: f32, dt_s: f32, frame: u32, led_co
     FX_DEADLINE.store(false, core::sync::atomic::Ordering::Relaxed);
     let b_loaded = FX_AUX_OWNER == AuxOwner::DeckB;
     if !(*addr_of!(DECK_A)).loaded() && !b_loaded {
+        XF_FRAME_DECKS = 0;
         return false;
     }
     if b_loaded {
         fx_latch_crossfade();
     }
+    XF_FRAME_DECKS = fx_frame_decks(b_loaded);
     // The room frame follows the map and the pose: rebuild when either changed
     // (only for effects that read it — the rest never pay the sweep).
     let uses_room = DECK_A.uses_room || (b_loaded && deck(DECK_B_IDX).is_some_and(|p| (*p).uses_room));
@@ -5943,6 +6756,8 @@ pub unsafe extern "C" fn lm_fx_update(time_s: f32, dt_s: f32, frame: u32, led_co
         // Q16.16 mirrors for LoadCtxFix (computed once per frame, not per LED).
         time_fix: q16_16(time_s),
         dt_fix: q16_16(dt_s),
+        // D-684: the effect clock's tick count (lm_fx_clock).
+        ticks: FX_CLOCK_TICKS,
         room_posed: FX_ROOM_POSED,
         room_min: FX_ROOM_MIN,
         room_max: FX_ROOM_MAX,
@@ -5967,6 +6782,7 @@ pub unsafe extern "C" fn lm_fx_update(time_s: f32, dt_s: f32, frame: u32, led_co
     // an all-float shader pays nothing at all (FUG-122).
     FX_F_TIME_FIX = q16_16(time_s);
     FX_F_DT_FIX = q16_16(dt_s);
+    FX_F_TICKS = FX_CLOCK_TICKS;
     (*addr_of_mut!(FX_SHADE_FRAME)).set(f);
     // Refresh the per-LED topology cache if a map/topology upload invalidated it,
     // so the coming shade() sweep sees current led.seg / led.s / led.branch.
@@ -6557,6 +7373,157 @@ pub unsafe extern "C" fn lm_fps_on_frame(
     c.set_wire_us(ledmapper_fps::wire_frame_us(wire_leds));
     c.set_leds(leds);
     c.on_frame_cpu(cost_us, cpu_us).delay_ms
+}
+
+// -- the crossfade hold (D-692) ----------------------------------------------------
+// While a glide (or a crossfade left between the decks) runs, both decks shade every
+// frame: the frame costs both effects plus the blend. The autoscaler alone found that
+// out a rung per 30-frame window, through late frames (mesh_effect r2: 20-38 ms frames
+// at 80 fps on every glide). Instead the rate drops BEFORE the first two-deck frame (a
+// scheduled glide is known a frame ahead) to what the two decks' MEASURED compute
+// holds, stays there steady while both shade, and comes back when one deck is left.
+//
+// Measured, not guessed: every frame's render compute is filed under what shaded it
+// (deck A alone, deck B alone, or both), keyed by the decks' programs; a deck's cost
+// is known once it has shaded alone (the effect showing before the glide; the previous
+// one on a glide back), the pair's once a two-deck frame ran. A deck never measured
+// yet (a new effect arriving) is assumed to cost what the other does until the first
+// two-deck frame measures the pair: the controller then re-fits to that at once.
+
+/// What shaded the frame being rendered: bit 0 deck A, bit 1 deck B (lm_fx_update).
+static mut XF_FRAME_DECKS: u8 = 0;
+/// Device ms of the earliest queued glide (set_crossfade{duration_ms} on SCHED), or
+/// i64::MAX: the hold starts the frame before it.
+static mut XF_GLIDE_DUE: i64 = i64::MAX;
+
+#[derive(Clone, Copy)]
+struct XfCost {
+    /// A deck's compute shading alone (EWMA µs, 0 = not measured), for program `key`.
+    one: [(u32, u32); 2],
+    /// Both decks' compute (EWMA µs, 0 = not measured), for the program pair `key`.
+    two: (u32, u32),
+}
+static mut XF_COST: XfCost = XfCost { one: [(0, 0); 2], two: (0, 0) };
+
+/// How far an on-arrival glide between two loaded decks starts ahead (ms): one frame
+/// at the current rate and a little, so a frame runs first whose hold (lm_fx_xf_frame's
+/// lookahead) paces the glide's first two-deck frame for both. 0 with one deck: nothing
+/// to hold for, the glide starts at once (as before).
+unsafe fn xf_arrival_lead_ms() -> i64 {
+    if xf_key(DECK_A_IDX) == 0 || xf_key(DECK_B_IDX) == 0 {
+        return 0;
+    }
+    let fps = (*addr_of!(FPS)).current_fps().max(1);
+    (1000 / fps as i64 + 5).min(60)
+}
+
+/// The SCHED due times moved (a clock step / time-base shift): the glide's too.
+unsafe fn xf_glide_shift(delta: i64) {
+    if XF_GLIDE_DUE != i64::MAX {
+        XF_GLIDE_DUE = XF_GLIDE_DUE.saturating_add(delta);
+    }
+}
+
+/// Which decks shade this frame, as fx_shade_decks decides it.
+unsafe fn fx_frame_decks(b_loaded: bool) -> u8 {
+    let a = (*addr_of!(DECK_A)).renders();
+    if !b_loaded {
+        return a as u8;
+    }
+    let t = FX_XF_POS;
+    let b = deck_renders(DECK_B_IDX);
+    let sa = a && !(b && t >= 1.0);
+    let sb = b && !(a && t <= 0.0);
+    sa as u8 | (sb as u8) << 1
+}
+
+/// The program on deck `d` (FNV-1a of its id and length; 0 = none).
+unsafe fn xf_key(d: usize) -> u32 {
+    let Some(p) = deck(d) else { return 0 };
+    if !(*p).loaded() {
+        return 0;
+    }
+    let mut h: u32 = 0x811c_9dc5 ^ (*p).len as u32;
+    for &c in &(*p).id[..(*p).id_len] {
+        h = (h ^ c as u32).wrapping_mul(0x0100_0193);
+    }
+    h | 1
+}
+
+/// Fold one sample into a keyed EWMA (a new key starts over).
+fn xf_ewma(slot: &mut (u32, u32), key: u32, us: u32) {
+    if slot.1 != key || slot.0 == 0 {
+        *slot = (us, key);
+    } else {
+        slot.0 = (slot.0 * 3 + us) / 4;
+    }
+}
+
+/// The measured cost of deck `d` alone for its current program (0 = unknown).
+unsafe fn xf_one(c: &XfCost, d: usize) -> u32 {
+    let k = xf_key(d);
+    if k != 0 && c.one[d].1 == k { c.one[d].0 } else { 0 }
+}
+
+/// File the frame's render compute and set the controller's crossfade hold for the
+/// next one: a glide queued within `period_ms` of this frame's time (two of the rung's
+/// periods: the lookahead) holds already, so its first two-deck frame is paced for both.
+/// Returns the hold's compute (0 = none), for the log.
+///
+/// # Safety
+/// Render task, under the player_mutex, after the frame's lm_fx_update.
+#[no_mangle]
+pub unsafe extern "C" fn lm_fx_xf_frame(cpu_us: u32, period_ms: u32) -> u32 {
+    let now_ms = sched_ffi::frame_ms();
+    let c = &mut *addr_of_mut!(XF_COST);
+    let (ka, kb) = (xf_key(DECK_A_IDX), xf_key(DECK_B_IDX));
+    let pair = (ka ^ kb.rotate_left(16)) | 1;
+    if cpu_us > 0 {
+        match XF_FRAME_DECKS {
+            1 => xf_ewma(&mut c.one[DECK_A_IDX], ka, cpu_us),
+            2 => xf_ewma(&mut c.one[DECK_B_IDX], kb, cpu_us),
+            3 => xf_ewma(&mut c.two, pair, cpu_us),
+            _ => {}
+        }
+    }
+    if XF_GLIDE_DUE <= now_ms {
+        XF_GLIDE_DUE = i64::MAX; // started (an on-arrival glide's; SCHED clears its own)
+    }
+    let soon = XF_GLIDE_DUE != i64::MAX && XF_GLIDE_DUE - now_ms <= period_ms as i64;
+    let both = XF_FRAME_DECKS == 3;
+    let want = both || soon || (sched_ffi::xf_ramping() && kb != 0 && ka != 0);
+    let (a, b) = (xf_one(c, DECK_A_IDX), xf_one(c, DECK_B_IDX));
+    let hold = if !want {
+        0
+    } else if c.two.1 == pair && c.two.0 > 0 {
+        c.two.0
+    } else {
+        // A deck not measured alone yet: assume it costs what the other does; the blend
+        // is a few % on top.
+        let (a, b) = (if a == 0 { b } else { a }, if b == 0 { a } else { b });
+        let est = a.saturating_add(b);
+        let est = if est == 0 { cpu_us.saturating_mul(2) } else { est };
+        est + est / 16
+    };
+    // Coming back: what the deck left showing costs (the glide's end decides which).
+    let left_b = player().crossfade() >= 0.5;
+    let release = match (left_b, a, b) {
+        (false, a, _) if a > 0 => a,
+        (true, _, b) if b > 0 => b,
+        _ if c.two.1 == pair => c.two.0.saturating_sub(if left_b { a } else { b }),
+        _ => 0,
+    };
+    (*addr_of_mut!(FPS)).set_hold_cpu(hold, release);
+    hold
+}
+
+/// True while the crossfade hold is in effect (the fps_state / [ft] log).
+///
+/// # Safety
+/// Under the player_mutex.
+#[no_mangle]
+pub unsafe extern "C" fn lm_fps_held() -> bool {
+    (*addr_of!(FPS)).held()
 }
 
 /// The sleep (ms) a frame owes the lower-priority tasks after `cpu_us` of render

@@ -18,9 +18,11 @@
    this connection: rename then works; disable the kiosk;
 10. console: re-enable, then the USB console's "kiosk off" disables it.
 
-Verdict (kiosk_core): PASS / FAIL (an assertion on a reached DUT) / SKIP (bench:
-no DUT, flash / provisioning failure, a reboot that never reconnects). DUT serial
-is captured with the reservation and its tail printed on FAIL.
+Verdict (kiosk_core): PASS / FAIL: a failed assertion on a reached DUT, a phase cut short
+(a reboot or console reset that never reconnects, a BLE scan or transport that never
+reached the board: D-648, never a SKIP), no DUT, a rig without an AP, or a failed flash or
+provisioning. DUT serial is
+captured with the reservation and its tail printed on FAIL.
 
     bazel run //pi/hitl/harness:kiosk_netstack
     bazel run //pi/hitl/harness:kiosk_netstack -- --device-ws wss://<ip>/ws   (no reboot/console)
@@ -43,6 +45,7 @@ from typing import Callable
 
 import hitl_ws
 import kiosk_core as core
+from ble_lock_core import PROVISION_LOCK_WAIT_S
 
 SECRET = "hitl-boo"
 TIMEOUT_S = 15
@@ -315,7 +318,7 @@ async def phase_main(
             s = await status(c)
             run.check(P, "status_after_boot", s.get("enabled") and s.get("attractActive"), str(s))
         else:
-            run.skip("reboot", "no reservation")
+            _log("[kiosk] reboot: not run (--device-ws: no reservation to drive it)")
 
         # -- idle revert ---------------------------------------------------------
         P = "revert"
@@ -421,7 +424,10 @@ async def phase_main(
             if improv is not None:
                 ir = await asyncio.to_thread(improv)
                 err = str(ir.get("error") or "")
-                if "no " in err and "found" in err or "transport" in err:
+                if ir.get("rig_side"):
+                    # The rig's BLE never reached the DUT: not a refusal, and not a pass.
+                    run.check(P, "improv_graded", False, err[:300])
+                elif "no " in err and "found" in err or "transport" in err:
                     run.skip(P, f"improv transport ({err[:80]})")
                 else:
                     run.check(P, "improv_refused", not ir.get("ok"), str(ir)[:300])
@@ -465,7 +471,7 @@ async def phase_main(
             r = await c.call({"type": "set_device_name", "name": name0 or "Led Widget"}, "welcome")
             run.check(P, "unlocked_for_all", r.get("type") == "welcome", str(r))
         else:
-            run.skip("console", "no reservation")
+            _log("[kiosk] console: not run (--device-ws: no reservation to drive it)")
         return fw
     finally:
         await c.close()
@@ -477,7 +483,7 @@ def run_device(args, attract: bytes, visitor: bytes) -> int:
     _log(core.result_line(run, fw))
     for f in core.failures(run):
         _log(f"[kiosk] FAIL {f}")
-    return 1 if core.verdict(run) == core.FAIL else 0
+    return 0 if core.verdict(run) == core.PASS else 1
 
 
 def run(args) -> int:
@@ -492,7 +498,9 @@ def run(args) -> int:
         _IDENTITY_MAC_RE,
         HarnessError,
         dut_target,
+        no_ap,
         provision_dut,
+        setup_failed,
         wire_provision_dut,
     )
 
@@ -500,25 +508,28 @@ def run(args) -> int:
     try:
         r.acquire()
     except ReserveError as e:
-        _log(f"[kiosk] no DUT ({e}) — SKIP (bench)")
-        return 0
+        _log(f"[kiosk] FAIL: no DUT ({e})")
+        return 1
     run_ = core.Run()
+    unreached = 0  # 1 once flash / provisioning / the tunnel failed (a FAIL)
     fw = None
     try:
         ssid, pw = r.wifi() or (None, None)
         if not ssid:
-            _log("[kiosk] the rig serves no AP — SKIP")
-            return 0
+            return no_ap("kiosk", r)
         if args.bundle:
-            r.scp_to([args.bundle], "/tmp/")
+            r.scp_to([args.bundle])
             fp = r.ssh_serialized(
-                f"hitl-flash /tmp/{os.path.basename(args.bundle)} --erase-fs --monitor --monitor-seconds 8",
+                f"hitl-flash {r.tmp}/{os.path.basename(args.bundle)} --erase-fs --monitor --monitor-seconds 8",
                 capture=True,
                 timeout=240,
             )
             if fp.returncode != 0:
-                _log(f"[kiosk] flash failed rc={fp.returncode} — SKIP (bench)")
-                return 0
+                return setup_failed(
+                    "kiosk",
+                    f"flash failed rc={fp.returncode}",
+                    (fp.stdout or "") + (fp.stderr or ""),
+                )
         try:
             redirect = wire_provision_dut(r, ssid, pw, 60)
         except HarnessError as e:
@@ -526,8 +537,7 @@ def run(args) -> int:
             try:
                 redirect = provision_dut(r, ssid, pw, 90)
             except Exception as e2:  # noqa: BLE001
-                _log(f"[kiosk] provisioning failed ({e2}) — SKIP (bench)")
-                return 0
+                return setup_failed("kiosk", f"provisioning failed ({e2})")
         host, port = dut_target(redirect, "wss")
 
         dut: dict[str, str] = {}
@@ -543,9 +553,9 @@ def run(args) -> int:
 
         here = os.path.dirname(os.path.abspath(__file__))
         r.scp_to(
-            [os.path.join(here, f) for f in ("hitl_ble_player.py", "hitl_improv.py", "improv.py")],
-            "/tmp/",
+            [os.path.join(here, f) for f in ("hitl_ble_player.py", "hitl_improv.py", "improv.py")]
         )
+        rt = r.tmp
 
         def _rig_json(cmd: str, timeout: float) -> dict:
             if "mac" not in dut:
@@ -561,20 +571,39 @@ def run(args) -> int:
         def ble(frames: list[bytes]) -> dict:
             b64 = ",".join(base64.b64encode(f).decode("ascii") for f in frames)
             return _rig_json(
-                "PYTHONPATH=/tmp python3 /tmp/hitl_ble_player.py exchange "
+                f"PYTHONPATH={rt} python3 {rt}/hitl_ble_player.py exchange "
                 f"--frames-b64 {b64} --timeout 20",
                 300,
             )
 
         def adv() -> dict:
-            return _rig_json("PYTHONPATH=/tmp python3 -c " + shlex.quote(ADV_SCAN), 120)
+            return _rig_json(f"PYTHONPATH={rt} python3 -c " + shlex.quote(ADV_SCAN), 120)
 
         def improv() -> dict:
-            return _rig_json(
-                f"PYTHONPATH=/tmp python3 /tmp/hitl_improv.py provision --ssid {shlex.quote(ssid)} "
-                f"--pass {shlex.quote(pw or '')} --timeout 30",
-                200,
-            )
+            # --deadline under the ssh limit: the provisioner answers (a rig-side stall
+            # included) instead of being killed with its rig locks still held.
+            try:
+                ir = _rig_json(
+                    f"PYTHONPATH={rt} python3 {rt}/hitl_improv.py provision "
+                    f"--ssid {shlex.quote(ssid)} --pass {shlex.quote(pw or '')} --timeout 30 "
+                    f"--deadline 170 --lock-wait {PROVISION_LOCK_WAIT_S:g}",
+                    200 + PROVISION_LOCK_WAIT_S,
+                )
+            except subprocess.TimeoutExpired as e:
+                tail = (
+                    e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes) else e.stderr
+                )
+                ir = {
+                    "ok": False,
+                    "rig_side": True,
+                    "error": f"rig BLE stalled: the rig's Improv provisioner gave no answer in "
+                    f"{e.timeout:.0f}s ({(tail or '')[-300:]!r})",
+                }
+            if ir.get("rig_side"):
+                # Said BEFORE the check fails, so the CI verdict reads it as the rig's
+                # failure (RIG_DOWN naming the rig), not the DUT's.
+                _log(f"[kiosk] {ir.get('error')} (rig {r.server})")
+            return ir
 
         def console(line: str) -> str:
             cmd = (
@@ -606,7 +635,8 @@ def run(args) -> int:
         if run_.reached:
             run_.check("driver", "exception", False, f"{type(e).__name__}: {e}")
         else:
-            _log(f"[kiosk] never reached the DUT ({type(e).__name__}: {e}) — SKIP (bench)")
+            # Flash, provisioning or the tunnel failed: a FAIL, never a SKIP.
+            unreached = setup_failed("kiosk", f"never reached the DUT ({type(e).__name__}: {e})")
     finally:
         r.release()
         _log(core.result_line(run_, fw))
@@ -614,7 +644,7 @@ def run(args) -> int:
             for f in core.failures(run_):
                 _log(f"[kiosk] FAIL {f}")
             _log(r.serial_tail())
-    return 1 if core.verdict(run_) == core.FAIL else 0
+    return 1 if unreached or core.verdict(run_) != core.PASS else 0
 
 
 def main() -> int:

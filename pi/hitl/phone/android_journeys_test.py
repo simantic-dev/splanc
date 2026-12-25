@@ -88,5 +88,36 @@ class RunJourneysLogTests(unittest.TestCase):
         self.assertTrue(os.path.exists(self.saved))
 
 
+class JoinWifiTests(unittest.TestCase):
+    def _res(self, out: str) -> _FakeRes:
+        return _FakeRes(lambda cmd, timeout: subprocess.CompletedProcess(cmd, 0, out, ""), "")
+
+    def test_join_ok_passes_the_pin_through(self) -> None:
+        res = self._res("before: ssid=HomeNet\nafter: ssid=amd-rig-ap\n")
+        with mock.patch.object(aj, "_log"):
+            aj._join_wifi(res, "amd-rig-ap", "pw", "1234")
+        self.assertIn("HITL_ANDROID_PIN=1234", res.cmds[0])
+        self.assertIn("ensure_phone_on_ap.py --ensure --ssid amd-rig-ap", res.cmds[0])
+
+    def test_already_on_the_ap_passes(self) -> None:
+        res = self._res("before: ssid=amd-rig-ap\nafter: ssid=amd-rig-ap (already on it)\n")
+        with mock.patch.object(aj, "_log"):
+            aj._join_wifi(res, "amd-rig-ap", "pw")
+
+    def test_ui_confirmed_join_passes_when_the_ssid_is_unreadable(self) -> None:
+        res = self._res(
+            "before: ssid=unknown\njoining through the Settings UI\n"
+            "after: ssid=amd-rig-ap (confirmed by the Settings-UI join)\n"
+        )
+        with mock.patch.object(aj, "_log"):
+            aj._join_wifi(res, "amd-rig-ap", "pw")
+
+    def test_failed_join_is_fatal_not_a_later_cert_error(self) -> None:
+        res = self._res("before: ssid=HomeNet\nafter: ssid=HomeNet (could not join 'amd-rig-ap')\n")
+        with mock.patch.object(aj, "_log"), self.assertRaises(SystemExit) as cm:
+            aj._join_wifi(res, "amd-rig-ap", "pw", "1234")
+        self.assertIn("amd-rig-ap", str(cm.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

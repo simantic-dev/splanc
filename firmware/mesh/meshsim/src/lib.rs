@@ -773,6 +773,7 @@ pub enum Ev {
     SessionSynced { session: u32, gateway: NodeId },
     GrantRenewalDue { session: u32, not_after: u32 },
     ShowEpoch(splanc_mesh::meshtime::ShowEpoch),
+    WallClock { gen: u32, origin: NodeId },
     Ejected,
     Scene { origin: NodeId, msg: SceneMsg },
     SceneFailed { origin: NodeId, op_id: u32, code: u16 },
@@ -794,6 +795,7 @@ impl From<Event<'_>> for Ev {
             Event::SessionSynced { session, gateway } => Ev::SessionSynced { session, gateway },
             Event::GrantRenewalDue { session, not_after } => Ev::GrantRenewalDue { session, not_after },
             Event::ShowEpoch(e) => Ev::ShowEpoch(e),
+            Event::WallClock { gen, origin } => Ev::WallClock { gen, origin },
             Event::Ejected => Ev::Ejected,
             Event::Scene { origin, msg } => Ev::Scene { origin, msg },
             Event::SceneFailed { origin, op_id, code } => Ev::SceneFailed { origin, op_id, code },
@@ -895,6 +897,10 @@ pub struct SimNode {
     pub applied: Vec<Applied>,
     pub showing: Option<Hash>,
     pub scene: Vec<(Hash, u16)>,
+    /// LED groups (docs/design/led-groups.md §5.2): this fixture's groups hash, and the group
+    /// modules its player accepted, as (import hash, groups hash) — the firmware's /lfs/gm.
+    pub groups_hash: u32,
+    pub modules: Vec<(u32, u32)>,
 }
 
 impl SimNode {
@@ -914,6 +920,16 @@ impl SimNode {
 
     pub fn class(&self) -> Class {
         self.stack.class()
+    }
+
+    /// How a core with import hash `import_hash` links here (the player's FxLinkState): 1 OK
+    /// with a stored module for it, 2 NO_MODULE without (every group empty).
+    pub fn link_state(&self, import_hash: u32) -> u8 {
+        if self.modules.iter().any(|&(ih, gh)| ih == import_hash && (gh == 0 || gh == self.groups_hash)) {
+            1
+        } else {
+            2
+        }
     }
 
     pub fn synced(&self, session: u32) -> bool {
@@ -1005,6 +1021,8 @@ impl World {
             applied: Vec::new(),
             showing: None,
             scene: Vec::new(),
+            groups_hash: 0,
+            modules: Vec::new(),
         });
         index
     }
@@ -1130,6 +1148,23 @@ impl World {
     fn player(n: &mut SimNode, local: i64, now: i64, e: &Ev) {
         let mesh_ms = n.stack.time.mesh_us(local) / 1_000;
         match e {
+            Ev::Scene { origin, msg } if n.blobs.get(&msg.blobs()[0].0).is_some_and(|b| b.starts_with(b"FXM1")) => {
+                // A group module (mesh_blob.rs: dispatched on arrival, gm.rs submit_module):
+                // stored unless it was built for other groups (0xb020 stale_module).
+                let b = n.blobs.get(&msg.blobs()[0].0).unwrap_or(&[]);
+                let word = |o: usize| b.get(o..o + 4).map_or(0, |w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
+                let (ih, gh) = (word(8), word(12));
+                let (status, code) = if gh != 0 && gh != n.groups_hash {
+                    (Status::Failed, 0xb020)
+                } else {
+                    n.modules.retain(|&(h, _)| h != ih);
+                    n.modules.push((ih, gh));
+                    (Status::Ok, 0)
+                };
+                if msg.want_reply() {
+                    let _ = n.stack.reply(*origin, &ReplyMsg { op_id: msg.op_id, status, arm: 144, code });
+                }
+            }
             Ev::Scene { origin, msg } => {
                 let mut status = Status::Ok;
                 if msg.flags & SceneMsg::APPLY != 0 {
@@ -1148,7 +1183,10 @@ impl World {
                     n.applied.push(Applied { at: now, mesh_ms: at_ms, late: late && msg.flags & SceneMsg::NOW == 0, blobs: msg.blobs().iter().map(|b| b.0).collect(), skipped, op_id: msg.op_id });
                 }
                 if msg.want_reply() {
-                    let _ = n.stack.reply(*origin, &ReplyMsg { op_id: msg.op_id, status, arm: 21, code: 0 });
+                    // As mesh_blob.rs: a scene applied after its time answers OK, code LATE.
+                    let late = msg.flags & SceneMsg::APPLY != 0 && msg.flags & SceneMsg::NOW == 0 && i64::from(msg.apply_at) <= mesh_ms;
+                    let code = if late && status == Status::Ok { 0xb011 } else { 0 };
+                    let _ = n.stack.reply(*origin, &ReplyMsg { op_id: msg.op_id, status, arm: 21, code });
                 }
             }
             Ev::Fetched { op_id, .. } => {
@@ -1186,6 +1224,42 @@ impl World {
             n.scene.push(s);
         }
         n.stack.distribute(local, 0, op_id, Targets::All, e, FETCH_TIMEOUT_US)
+    }
+
+    /// Gateway `i` sends a group module to `targets` (mesh_blob.rs `share_module`): one blob,
+    /// fetched from the gateway and applied on arrival, each target answering.
+    pub fn send_module(&mut self, i: usize, op_id: u32, module: &[u8], targets: Targets) -> Result<usize, SendError> {
+        let local = self.local(i);
+        let n = &mut self.nodes[i];
+        let e = n.blobs.put(module);
+        let flags = SceneMsg::APPLY | SceneMsg::NOW | SceneMsg::WANT_REPLY;
+        let msg = SceneMsg::new(op_id, flags, 0, targets, &[e]).ok_or(SendError::TooBig)?;
+        n.stack.share_as(local, 0, &msg, 10_000_000, 144)
+    }
+
+    /// Gateway `i` cues an effect ("mesh_cue", mesh_blob.rs `cue`): `targets` fetch it and
+    /// answer "have"; nothing applies. Its blob, for [`World::switch_effect`].
+    pub fn cue_effect(&mut self, i: usize, op_id: u32, effect: &[u8], targets: Targets) -> Result<(Hash, u16), SendError> {
+        let local = self.local(i);
+        let n = &mut self.nodes[i];
+        let e = n.blobs.put(effect);
+        n.scene = vec![e];
+        let msg = SceneMsg::new(op_id, SceneMsg::WANT_REPLY, 0, targets, &[e]).ok_or(SendError::TooBig)?;
+        n.stack.share(local, 0, &msg, FETCH_TIMEOUT_US)?;
+        Ok(e)
+    }
+
+    /// The cue's switch (mesh_blob.rs `cue_apply`): `targets` apply blob `e` at `at_ms` on
+    /// the show clock, no fetch phase first; the gateway too.
+    pub fn switch_effect(&mut self, i: usize, op_id: u32, e: (Hash, u16), targets: Targets, at_ms: u32) -> Result<usize, SendError> {
+        let local = self.local(i);
+        let now = self.now;
+        let n = &mut self.nodes[i];
+        let msg = SceneMsg::new(op_id, SceneMsg::APPLY | SceneMsg::WANT_REPLY, at_ms, targets, &[e]).ok_or(SendError::TooBig)?;
+        let r = n.stack.share(local, 0, &msg, 3_000_000)?;
+        n.showing = Some(e.0);
+        n.applied.push(Applied { at: now, mesh_ms: i64::from(at_ms), late: false, blobs: vec![e.0], skipped: 0, op_id });
+        Ok(r)
     }
 
     /// Run until `cond` holds or `max_ms` pass; the elapsed ms, or None.

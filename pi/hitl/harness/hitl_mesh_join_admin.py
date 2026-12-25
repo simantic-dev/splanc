@@ -53,11 +53,11 @@ import threading
 import time
 from contextlib import ExitStack, contextmanager
 
-from hitl_client import Reservation
 from hitl_mesh_apply_at_skew import TimeDut, _hello, _rpc
 from hitl_mesh_gateway import Gw, _enc, mesh_send
 from hitl_mesh_smoke import _load_effect, _wait_lease
 from hitl_mesh_spike import _flash, _runfile
+from mesh_gang import acquire_gang
 from mesh_join_admin_core import (
     admin_error,
     crypto_us,
@@ -216,9 +216,8 @@ def run(args: argparse.Namespace) -> int:
 
     with ExitStack() as stack:
         units = args.units or [None] * 3
-        for i, unit in enumerate(units):
-            r = Reservation(server=args.server, owner=args.owner, device=unit, sku="esp32c6")
-            stack.enter_context(r)
+        # One rig's DUTs, all or none (mesh_gang: no split rigs, no deadlock in CI).
+        for i, r in enumerate(acquire_gang(stack, units, args.server, args.owner)):
             _log(f"reserved {r._unit} ({r.id})")
             d = TimeDut(r, LABELS[i], args.out)
             d.url = ""
@@ -254,7 +253,7 @@ def run(args: argparse.Namespace) -> int:
                 f.write(boot[d.label])
             if not ble_advertising(boot[d.label]):
                 raise SystemExit(f"[mesh_join_admin] {d.label}: app never came up")
-            d.res.scp_to(shipped, "/tmp/")
+            d.res.scp_to(shipped)
             d.proc = None
             d.start(args.bridge_seconds)
 

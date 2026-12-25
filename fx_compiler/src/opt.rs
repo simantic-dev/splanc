@@ -166,6 +166,13 @@ pub(crate) fn op_len(code: &[u8], pc: usize) -> Option<usize> {
         PUSH_CONSTS => 2 + 2 * b(0) as usize,
         LOAD_CTX_LANES => 5,
         MUL_ADD => 2,
+        LOAD_UNIFORM_W | LOAD_STATE_W | STORE_STATE_W => 4,
+        LOAD_STATE_IDX_W | STORE_STATE_IDX_W => 7,
+        PHASE_STEP => 6,
+        PHASE_SYNC => 8,
+        // LED groups: `[132][slot]`, a pure push (never folded: its value is
+        // only known at link time).
+        CALL_IMPORT => 2,
         _ => return None,
     };
     Some(n)
@@ -185,7 +192,7 @@ pub(crate) fn optimize(
     consts: &mut Vec<u32>,
     update: &mut u16,
     shade: &mut u16,
-    memo: Option<(&crate::memo::MemoConfig, &[crate::memo::BufShape], u8)>,
+    memo: Option<(&crate::memo::MemoConfig, &[crate::memo::BufShape], u16)>,
 ) -> (Vec<u8>, Option<crate::memo::MemoReport>) {
     let mut prog = match decode(code, *update, *shade) {
         Some(p) => p,
@@ -273,6 +280,9 @@ pub(crate) struct Prog {
     /// The per-frame prepare entry the memo pass synthesizes (never decoded:
     /// it only exists after `crate::memo::run`).
     pub(crate) prep: Option<u32>,
+    /// Each import slot's class (LED groups; `CallImport`'s variance), set by
+    /// the memo pass from its config. Empty = every import is Dynamic.
+    pub(crate) import_classes: Vec<u8>,
     next_id: u32,
 }
 
@@ -344,6 +354,7 @@ fn decode(code: &[u8], update: u16, shade: u16) -> Option<Prog> {
         update: entry(update)?,
         shade: entry(shade)?,
         prep: None,
+        import_classes: Vec::new(),
         next_id: offs.len() as u32,
     })
 }
@@ -882,6 +893,9 @@ fn operand_src(ins: &Ins) -> Option<(u8, u16)> {
         op::LOAD_LOCAL if ins.ops[1] == 1 => Some((1, ins.ops[0] as u16)),
         op::LOAD_STATE if ins.ops[1] == 1 => Some((2, ins.ops[0] as u16)),
         op::LOAD_UNIFORM if ins.ops[1] == 1 => Some((3, ins.ops[0] as u16)),
+        // BinTop/BinPair carry a u16 index, so a wide scalar load fuses too.
+        op::LOAD_STATE_W if ins.ops[2] == 1 => Some((2, u16::from_le_bytes([ins.ops[0], ins.ops[1]]))),
+        op::LOAD_UNIFORM_W if ins.ops[2] == 1 => Some((3, u16::from_le_bytes([ins.ops[0], ins.ops[1]]))),
         _ => None,
     }
 }

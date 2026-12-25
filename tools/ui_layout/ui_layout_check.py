@@ -23,7 +23,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bridge_scenarios  # noqa: E402
 import connect_scenarios  # noqa: E402
 import credits_scenarios  # noqa: E402
+import devmap_scenarios  # noqa: E402
 import editor_scenarios  # noqa: E402
+import groups_scenarios  # noqa: E402
 import layout_guard  # noqa: E402
 import mesh_scenarios  # noqa: E402
 import newfixture_scenarios  # noqa: E402
@@ -33,7 +35,9 @@ SCENARIO_MODULES = [
     bridge_scenarios,
     connect_scenarios,
     credits_scenarios,
+    devmap_scenarios,
     editor_scenarios,
+    groups_scenarios,
     mesh_scenarios,
     newfixture_scenarios,
     oobe_scenarios,
@@ -79,6 +83,7 @@ def main() -> int:
     )
     ap.add_argument("--viewport", choices=sorted(layout_guard.VIEWPORTS), help="one viewport only")
     ap.add_argument("--theme", choices=layout_guard.THEMES, help="one theme only")
+    ap.add_argument("--size", help="WxH: render --viewport at this size instead (e.g. 1440x900)")
     ap.add_argument(
         "--selftest",
         action="store_true",
@@ -102,6 +107,11 @@ def main() -> int:
     if a.selftest:
         return selftest(dist)
     vps = {a.viewport: layout_guard.VIEWPORTS[a.viewport]} if a.viewport else None
+    if a.size:
+        if not a.viewport:
+            sys.exit("--size needs --viewport")
+        w, h = (int(x) for x in a.size.lower().split("x"))
+        vps = {a.viewport: {"width": w, "height": h}}
     themes = (a.theme,) if a.theme else layout_guard.THEMES
     res = layout_guard.run_scenarios(dist, scenarios, shots, vps, themes)
     bad = {k: v for k, v in res.items() if v}

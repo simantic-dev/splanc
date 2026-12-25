@@ -4,7 +4,7 @@
 //! per rAF, and shades the current map's LED positions → colors for MapView.
 //! Running the SAME VM means the preview cannot drift from the device.
 
-use ledmapper_fx_vm::{dbg, Budget, Frame, Led, Program, Vm, MAX_STATE};
+use ledmapper_fx_vm::{dbg, link, Budget, Frame, Led, Module, Program, Vm, MAX_STATE};
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen]
@@ -12,6 +12,8 @@ pub struct FxPreview {
     bytes: Vec<u8>, // owned .fxb; re-parsed per tick (cheap header parse)
     vm: Vm,
     frame: Frame,
+    // The effect clock in Q16.16 ticks (Frame::ticks, D-684): the sum of the dts.
+    ticks: u32,
     // Hidden-buffer/texture arena (the browser mirror of the device's fx arena).
     // BYTE-addressed (FUG-10 packed storage). Sized to prog.arena_bytes(led_count)
     // in update(); resize preserves contents so buffers persist across frames
@@ -25,6 +27,9 @@ pub struct FxPreview {
     topo_s: Vec<f32>,
     topo_branch: Vec<u8>,
     topo_dist: Vec<f32>,
+    // The LED groups link region (docs/design/led-groups.md §3.5); the Vm
+    // holds a pointer into it, so it is only replaced via relink().
+    link: Vec<u8>,
 }
 
 #[wasm_bindgen]
@@ -36,12 +41,34 @@ impl FxPreview {
             bytes: fxb.to_vec(),
             vm: Vm::new(),
             frame: Frame::default(),
+            ticks: 0,
             arena: Vec::new(),
             topo_seg: Vec::new(),
             topo_s: Vec::new(),
             topo_branch: Vec::new(),
             topo_dist: Vec::new(),
+            link: Vec::new(),
         })
+    }
+
+    /// Link a group module (`.fxm`, empty = none) for `led_count` LEDs: the
+    /// device's link step, so the preview reads the same group values. Returns
+    /// the link report JSON `{state, consts, lanes, live, empty, bytes}`.
+    pub fn link_module(&mut self, fxm: &[u8], led_count: u32, groups_hash: u32) -> String {
+        link_into(&self.bytes, &mut self.vm, &mut self.link, fxm, led_count, groups_hash, link::FORCE_AUTO)
+    }
+
+    /// [`link_module`] with the lane step skipped (`force` 1: every per-LED
+    /// slot evaluates the module live) or no module at all (2: defaults): the
+    /// preview's A/B for the cost of a group query.
+    pub fn link_module_forced(&mut self, fxm: &[u8], led_count: u32, groups_hash: u32, force: u8) -> String {
+        link_into(&self.bytes, &mut self.vm, &mut self.link, fxm, led_count, groups_hash, force)
+    }
+
+    /// Unbind the group module: every group query reads its default.
+    pub fn clear_link(&mut self) {
+        self.vm.clear_link();
+        self.link = Vec::new();
     }
 
     /// Set a uniform's value(s) live (slot count = its width).
@@ -131,6 +158,10 @@ impl FxPreview {
         // Q16.16 mirrors so a fixed-only shader (LoadCtxFix) previews identically
         // to the device, which caches these fixed forms (FUG-122).
         let q16 = |x: f32| (x * 65536.0) as i32;
+        // The preview's effect clock in ticks: the running sum of dt_fix (whole
+        // ticks, preview.ts carries the remainder), so a `phase_sync()` phase
+        // steps like `phase_step()` from 0 here (one fixture, no shared base).
+        self.ticks = self.ticks.wrapping_add(q16(dt) as u32);
         self.frame = Frame {
             time,
             dt,
@@ -138,6 +169,7 @@ impl FxPreview {
             led_count,
             time_fix: q16(time),
             dt_fix: q16(dt),
+            ticks: self.ticks,
             ..Default::default()
         };
         if let Ok(prog) = Program::parse(&self.bytes) {
@@ -238,6 +270,7 @@ pub struct FxReplay {
     frame: Frame,
     arena: Vec<u8>,
     budget: u32,
+    link: Vec<u8>,
 }
 
 #[wasm_bindgen]
@@ -251,7 +284,18 @@ impl FxReplay {
             frame: Frame::default(),
             arena: Vec::new(),
             budget: ledmapper_fx_vm::DEFAULT_BUDGET,
+            link: Vec::new(),
         })
+    }
+
+    /// Link the device's group module (see FxPreview::link_module).
+    pub fn link_module(&mut self, fxm: &[u8], led_count: u32, groups_hash: u32) -> String {
+        link_into(&self.bytes, &mut self.vm, &mut self.link, fxm, led_count, groups_hash, link::FORCE_AUTO)
+    }
+
+    pub fn clear_link(&mut self) {
+        self.vm.clear_link();
+        self.link = Vec::new();
     }
 
     /// The per-invocation instruction budget (the device's `budget`).
@@ -417,4 +461,33 @@ pub fn fx_blend_rgb8(a: &[u8], b: &[u8], t: f32, mode: u32) -> Vec<u8> {
     };
     let (r, gg, bl) = ledmapper_keypoint::blend_rgb8(g(a), g(b), t, mode);
     vec![r, gg, bl]
+}
+
+/// Link `fxm` against the core `fxb` into a fresh region (sized for every lane)
+/// and bind it; an unparsable module links as none (defaults).
+fn link_into(fxb: &[u8], vm: &mut Vm, region: &mut Vec<u8>, fxm: &[u8], led_count: u32, groups_hash: u32, force: u8) -> String {
+    vm.clear_link();
+    let Ok(prog) = Program::parse(fxb) else {
+        *region = Vec::new();
+        return "{\"state\":0}".into();
+    };
+    let module = if fxm.is_empty() { None } else { Module::parse(fxm).ok() };
+    let n = led_count as usize;
+    let mut mem = vec![0u8; link::link_bytes_all_lanes(&prog, module.as_ref(), n)];
+    let r = link::link_forced(&prog, module.as_ref(), n, groups_hash, &mut mem, force);
+    mem.truncate(r.bytes);
+    *region = mem;
+    if !region.is_empty() {
+        vm.set_link(region);
+    }
+    format!(
+        "{{\"state\":{},\"consts\":{},\"lanes\":{},\"live\":{},\"empty\":{},\"bytes\":{},\"module_ok\":{}}}",
+        r.state,
+        r.consts,
+        r.lanes,
+        r.live,
+        r.empty,
+        r.bytes,
+        module.is_some() || fxm.is_empty()
+    )
 }

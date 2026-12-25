@@ -21,7 +21,15 @@
  */
 
 import { ClientMessageSchema, SetUniformsSchema } from "../../web/src/gen/ledmapper_pb";
-import { applyAt, LedMapperClient, ServerErrorReply, type SocketFactory } from "../../web/src/net/client";
+import {
+  applyAt,
+  LedMapperClient,
+  MeshSendRefused,
+  RequestTimeoutError,
+  ServerErrorReply,
+  type PulledMappingBundle,
+  type SocketFactory,
+} from "../../web/src/net/client";
 import type { ClientMessage } from "@ledmapper/protocol";
 import {
   encodeClient,
@@ -64,7 +72,27 @@ import { renderedChannels } from "./channels";
 import { P4_KIND } from "./firmware";
 import type { Pose } from "./config";
 import { FxDebugger } from "../../web/src/fx/fxDebug";
-import { compile, type CompileOutcome, type Toolchain } from "./fxhost";
+import { fxLimitsFor } from "../../web/src/fx/preview";
+import { compile, groupModuleGenerator, type CompileOutcome, type Toolchain } from "./fxhost";
+import type { GroupsCache } from "./groupsCache";
+import {
+  coreImports,
+  groupWarnings,
+  linkStateName,
+  linkUnsupportedMessage,
+  maxModuleBytesFor,
+  ModuleSendCache,
+  planLinks,
+  relinkAfterGroupsChange,
+  sendModulesViaMesh,
+  type DeviceGroupsInfo,
+  type LinkPlan,
+  type LinkTarget,
+  type TargetLink,
+  type RelinkReport,
+} from "../../web/src/fx/groupLink";
+import { normalizeGroups, resolveGroups, validateGroups, type LedGroupsDoc } from "../../web/src/geom/ledGroups";
+import { groupTreeLines, groupTreeText } from "../../web/src/geom/groupTree";
 import { cancellation, progress } from "./progress";
 import type { ClockSync } from "./timesync";
 import { pushWallClock, rtcChipName, type ClockState, type RtcChip } from "../../web/src/net/wallClock";
@@ -72,6 +100,8 @@ import { scanLabel } from "../../web/src/hardware/sensorDb";
 import { hostPosixTz } from "./hostTz";
 import { clockView, timeFromInput, zoneFromInput } from "./wallclock";
 import { applyAtOf, type Scheduled } from "./schedule";
+import { BRIDGE_FIRMWARE, MESH_INNER_MAX, MESH_LEAD_MS, meshResultError, type MeshResultInfo } from "../../web/src/net/mesh";
+import { deviceHasMeshCue, type MeshShareOptions } from "../../web/src/net/meshEffect";
 import {
   readSchedule,
   ruleToWire,
@@ -171,6 +201,31 @@ export function curveAt(curve: Curve, u: number): number {
   }
 }
 
+/** SetCrossfade.curve for a {@link Curve} (the firmware's glide, "xf_ramp"). */
+export const CURVE_CODE: Record<Curve, number> = { linear: 0, ease: 1, ease_in: 2, ease_out: 3 };
+
+/** The set_uniforms messages that carry `values` for `deck` through a mesh: each fits one
+ * mesh packet (MESH_INNER_MAX), uncommitted; `effectId` / `applyAtMs` on every one. */
+export function meshUniformMessages(
+  values: readonly UniformValueFlat[],
+  deck: Deck,
+  o: { effectId?: string; applyAtMs?: number } = {},
+): ({ type: string } & Record<string, unknown>)[] {
+  const base = { type: "set_uniforms", commit: false, deck, ...(o.effectId ? { effectId: o.effectId } : {}), ...(o.applyAtMs !== undefined ? { applyAtMs: o.applyAtMs } : {}) };
+  const size = (vs: UniformValueFlat[]) => encodeClient({ ...base, values: vs } as unknown as ClientMessage).length;
+  const out: ({ type: string } & Record<string, unknown>)[] = [];
+  let cur: UniformValueFlat[] = [];
+  for (const c of chunkUniformValues(values)) {
+    if (cur.length && size([...cur, c]) > MESH_INNER_MAX) {
+      out.push({ ...base, values: cur });
+      cur = [];
+    }
+    cur.push(c);
+  }
+  if (cur.length) out.push({ ...base, values: cur });
+  return out;
+}
+
 /** One deck as list_decks reports it. */
 export interface DeckView {
   deck: Deck;
@@ -207,10 +262,86 @@ export interface CueResult {
   to: number;
 }
 
+/**
+ * A deploy waiting on the idle FX deck for its scheduled start (deploy_effect on
+ * several players, D-650): {@link DeviceSession.cueDeploy} loads it there without
+ * showing it, {@link DeviceSession.startDeploy} switches to it (on the shared time
+ * base), {@link DeviceSession.settleOnDeckA} moves a stateless one from deck B back
+ * to deck A afterwards (persisted, JIT).
+ */
+export interface DeployCue {
+  effectId: string;
+  /** The deck it waits on (the idle one; B when nothing was running). */
+  deck: Deck;
+  /** Loaded parked (not running until the start: its state starts then, on every
+   * player at once) rather than running unseen behind the crossfade (deck A: a parked
+   * deck-A upload would be persisted parked and boot dark). */
+  parked: boolean;
+  /** The deck that was showing (null: nothing was running). */
+  from: Deck | null;
+  /** Held for deck A (firmware "fx_hold", D-680): nothing is loaded until the start,
+   * which loads it there on its frame: no deck-B run, no settle afterwards. */
+  held: boolean;
+  bytecodeBytes: number;
+  uniformNames: string[];
+  /** The round trip of this player's last small request (ms): how far ahead its start
+   * has to be sent. */
+  rttMs: number;
+  /** @internal */
+  incoming: Deployed;
+  /** @internal */
+  outgoing: Deployed | null;
+}
+
+/**
+ * A deploy cued on a mesh through its gateway ({@link DeviceSession.meshCueDeploy}).
+ * "held": the gateway has "mesh_cue": every member fetched the effect and holds it; the
+ * switch loads it on deck A at the instant. "deck": loaded on the idle deck of every
+ * member (as {@link DeployCue}); the switch is relayed set_effect + set_crossfade.
+ */
+export interface MeshDeployCue {
+  effectId: string;
+  kind: "held" | "deck";
+  deck: Deck;
+  parked: boolean;
+  from: Deck | null;
+  bytecodeBytes: number;
+  uniformNames: string[];
+  rttMs: number;
+  /** The mesh_send targets (empty: every member). */
+  targets: { nodes?: number[] };
+  /** The cue's per-member answers (OK: holds it, or loaded it on the idle deck). */
+  cued: MeshResultInfo;
+  /** @internal */
+  incoming: Deployed;
+  /** @internal */
+  outgoing: Deployed | null;
+}
+
+/** rollback_effect on a mesh, between its cue and its start ({@link DeviceSession.meshRollbackCue}). */
+export type MeshRollback =
+  | { kind: "fade"; prev: Deployed; rttMs: number }
+  | { kind: "share"; prev: Deployed; cue: MeshDeployCue; rttMs: number }
+  | { kind: "off"; rttMs: number };
+
+/** How long the set_uniforms tool waits for the player's answer, per attempt (ms). A C6
+ * answers in tens of ms; a reply can be lost (dropped on a full send window), so one
+ * resend follows. */
+export const UNIFORMS_CONFIRM_MS = 2000;
+
 export class ToolError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "ToolError";
+  }
+}
+
+/** The idle deck can't take the effect next to the one showing (the two decks share
+ * one buffer arena): deploy_effect then loads it on deck A at once instead. */
+export class DeckRoomError extends ToolError {
+  constructor(message: string) {
+    super(message);
+    this.name = "DeckRoomError";
   }
 }
 
@@ -226,7 +357,7 @@ export interface SessionOptions {
   toolchain?: Toolchain;
 }
 
-interface Deployed {
+export interface Deployed {
   effectId: string;
   /** Its bytecode; undefined for an effect this bridge didn't upload (one the app
    * or another client put on the device — it can only be restored while it is
@@ -247,6 +378,18 @@ interface Deployed {
   values: Map<number, number[]>;
 }
 
+/** An effect's start values: each declared uniform's `known` value, else its default (what
+ * a deploy, crossfade or rollback sets right after loading it). */
+function startValues(d: Deployed, known?: Map<number, number[]>): UniformValueFlat[] {
+  const held = new Map(
+    reassembleUniformValues(
+      [...(known ?? [])].map(([slot, value]) => ({ slot, value })),
+      d.uniforms,
+    ).map((v) => [v.slot, v.value]),
+  );
+  return d.uniforms.map((u) => ({ slot: u.slot, value: held.get(u.slot) ?? u.default }));
+}
+
 /** Record `values` into a slot-keyed map as ≤4-float wire chunks. */
 function noteChunks(into: Map<number, number[]>, values: readonly UniformValueFlat[]): void {
   for (const c of chunkUniformValues(values)) into.set(c.slot, c.value);
@@ -263,7 +406,7 @@ export class DeviceSession {
   private queue: Promise<unknown> = Promise.resolve();
   private readonly extraFeatures: string[];
   readonly streamHz: number;
-  private fixture: { mapId: string; bundle: MappingBundle } | null = null;
+  private fixture: { mapId: string; bundle: PulledMappingBundle } | null = null;
   private current: Deployed | null = null;
   private previous: Deployed | null = null;
   /** The live deck as this session last set/learned it (null: not yet known —
@@ -644,6 +787,8 @@ export class DeviceSession {
   }
 
   private mapError(e: unknown): Error {
+    // A mesh gateway's refusal: the mesh paths decide on its reason (meshDeploy.ts).
+    if (e instanceof MeshSendRefused) return e;
     if (e instanceof ServerErrorReply) {
       const code = e.code;
       if (code === "unsupported" || code === "unsupported_effect") {
@@ -699,8 +844,9 @@ export class DeviceSession {
     };
   }
 
-  /** The stored map + topology, pulled once in chunks and cached by map id. */
-  async mappingBundle(refresh = false): Promise<MappingBundle> {
+  /** The stored map + topology (+ LED groups and the device's groups_hash, firmware
+   * "led_groups"), pulled once in chunks and cached by map id. */
+  async mappingBundle(refresh = false): Promise<PulledMappingBundle> {
     if (this.fixture && !refresh) return this.fixture.bundle;
     const bundle = await this.run(() => this.client.pullStoredMap());
     this.fixture = { mapId: bundle.map?.mapId ?? "", bundle };
@@ -1017,6 +1163,7 @@ export class DeviceSession {
           `${e.effectId} doesn't compile:\n${c.diagnostics.map((x) => `${x.line}:${x.col}: ${x.msg}`).join("\n")}`,
         );
       }
+      await this.linkGroups(c.fxb);
       await this.run(() => this.client.storeEffect(e.effectId, e.name, c.fxb));
     }
     // <= 4 rules per frame: a replace sends the first frame with replace_all, then upserts.
@@ -1088,6 +1235,20 @@ export class DeviceSession {
       this.scheduleHeldAt = null;
       void this.run(() => this.client.setSchedule({ releaseHold: true }), true).catch(() => undefined);
     }
+  }
+
+  /**
+   * Keep a Show-Mode-locked lamp's one Wi-Fi session busy (the bridge, every
+   * {@link LOCK_KEEPALIVE_MS} of silence). The firmware hands a session that sent no
+   * client message for 15 s to a newcomer, and a time_sync_ping heartbeat doesn't count
+   * (firmware session_takeover.h counts_as_activity), so a quiet show lamp would be
+   * taken by the next phone. A get_status is a real, idempotent request that every
+   * firmware answers and that counts as activity. Bounded: a lost answer never
+   * blocks the session's queue.
+   */
+  async keepBusy(timeoutMs = 3000): Promise<void> {
+    const c = this.client as unknown as { request(m: unknown, t: string, ms?: number): Promise<unknown> };
+    await this.run(() => c.request({ type: "get_status" }, "status", timeoutMs));
   }
 
   async getPower(): Promise<Record<string, unknown>> {
@@ -1206,6 +1367,7 @@ export class DeviceSession {
       if ((spec.uniforms?.length ?? 0) > MAX_TRANSITION_UNIFORMS) {
         throw new ToolError(`at most ${MAX_TRANSITION_UNIFORMS} uniform values per transition (got ${spec.uniforms!.length})`);
       }
+      await this.linkGroups(spec.effect.fxb);
       await this.run(() => this.client.storeTransitionEffect(slot, spec.effect!.effectId, spec.effect!.fxb));
       stored[dir] = spec.effect.effectId;
     }
@@ -1495,6 +1657,18 @@ export class DeviceSession {
     return this.has("apply_at") && DeviceSession.encodable({ type: "set_brightness", brightness: 1, applyAtMs: 1 });
   }
 
+  /** A fade can go as one glide the player advances every frame (set_crossfade
+   * {durationMs, curve}, "xf_ramp") — both ends know it. */
+  canGlide(): boolean {
+    return this.has("xf_ramp") && DeviceSession.encodable({ type: "set_crossfade", position: 0, durationMs: 1, curve: 1 });
+  }
+
+  /** set_uniforms can name the effect its values are for ("fx_values_for"): start values
+   * that ride a timed switch. */
+  canValuesFor(): boolean {
+    return this.has("fx_values_for") && DeviceSession.encodable({ type: "set_uniforms", values: [], effectId: "x" });
+  }
+
   /** `at` as this player's apply_at_ms (undefined: on arrival, or it can't). */
   private applyAtMs(at: Scheduled | undefined, hubMs?: number): number | undefined {
     return at && this.canApplyAt() ? applyAtOf(at, hubMs) : undefined;
@@ -1520,13 +1694,45 @@ export class DeviceSession {
   }
 
   /** Resolve + send uniform values. `commit` persists them (when supported). */
+  /** The set_uniforms tool: resolves once the player acknowledged the values (Dec 5 show
+   * postmortem, fix 4). The device answers every set_uniforms (a playback_state for one
+   * without a live-channel seq); a missing answer is retried once (setting the same
+   * values twice is harmless), then reported: the values may not have applied. */
   async setUniforms(values: Record<string, UniformInput>, commit = false, at?: Scheduled): Promise<UniformValueFlat[]> {
     this.assertUnlocked();
     const a = await this.activeEffect();
     if (!a.effectId) throw new ToolError("no effect is loaded; deploy one first");
     const wire = resolve(a.uniforms, values);
-    await this.run(async () => this.sendUniforms(wire, commit, this.liveDeck(), this.applyAtMs(at)));
+    await this.run(async () => this.sendUniformsConfirmed(wire, commit, this.liveDeck(), this.applyAtMs(at)));
     return wire;
+  }
+
+  /** How long the set_uniforms tool waits for the player's answer, per attempt (ms). */
+  confirmTimeoutMs = UNIFORMS_CONFIRM_MS;
+
+  private async sendUniformsConfirmed(values: UniformValueFlat[], commit: boolean, deck: Deck, applyAtMs?: number): Promise<void> {
+    const msg = this.uniformsMessage(values, commit, deck, applyAtMs);
+    const c = this.client as unknown as { request(m: unknown, t: string, ms?: number): Promise<unknown> };
+    let last: Error | null = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (!this.client.isConnected) throw new ToolError("the player connection is down");
+      try {
+        await c.request(msg, "playback_state", this.confirmTimeoutMs);
+        this.client.live.noteValues(values, deck);
+        this.noteSent(values, deck);
+        return;
+      } catch (e) {
+        last = e as Error;
+        if (!(e instanceof RequestTimeoutError)) break;
+      }
+    }
+    if (last instanceof RequestTimeoutError) {
+      throw new ToolError(
+        `sent, but the player didn't acknowledge the values (2 tries, ${this.confirmTimeoutMs / 1000} s each): ` +
+          `they may not have applied`,
+      );
+    }
+    throw new ToolError(`the values weren't confirmed: ${last?.message ?? "unknown error"}`);
   }
 
   /** Live uniform push (the live mux, ramps; slider drags) on `deck` (default:
@@ -1555,21 +1761,42 @@ export class DeviceSession {
   }
 
   /** `deck` default: the live deck. Deck B is never persisted (commit ignored). */
-  private sendUniforms(values: UniformValueFlat[], commit: boolean, deck: Deck = this.liveDeck(), applyAtMs?: number): void {
+  /** A set_uniforms message (no live-channel seq: the device answers with playback_state). */
+  private uniformsMessage(
+    values: UniformValueFlat[],
+    commit: boolean,
+    deck: Deck,
+    applyAtMs?: number,
+    effectId?: string,
+  ): Record<string, unknown> {
+    const msg: Record<string, unknown> = { type: "set_uniforms", values };
+    if (this.has("uniform_commit") && COMMIT_IN_PROTO) msg["commit"] = commit;
+    if (deck !== 0) msg["deck"] = deck;
+    Object.assign(msg, applyAt(applyAtMs));
+    // For that effect only ("fx_values_for"): a deck holding another drops them.
+    if (effectId) msg["effectId"] = effectId;
+    return msg;
+  }
+
+  private sendUniforms(
+    values: UniformValueFlat[],
+    commit: boolean,
+    deck: Deck = this.liveDeck(),
+    applyAtMs?: number,
+    effectId?: string,
+  ): void {
     // `commit` is a newer SetUniforms field (device-side spec work). Only send it
     // when the firmware says it understands it; older firmware commits on its
     // own coalesced schedule, so a ramp's final set still persists there.
     // Both halves must agree: the firmware advertises it AND this bundle's proto
     // has the field (fromJson would reject an unknown one). TODO(uniform_commit):
     // true once the device PR's proto change is regenerated into web/src/gen.
-    const msg: Record<string, unknown> = { type: "set_uniforms", values };
-    if (this.has("uniform_commit") && COMMIT_IN_PROTO) msg["commit"] = commit;
-    if (deck !== 0) msg["deck"] = deck;
-    Object.assign(msg, applyAt(applyAtMs));
+    const msg = this.uniformsMessage(values, commit, deck, applyAtMs, effectId);
     const ok = (this.client as unknown as { send(m: unknown): boolean }).send(msg);
     if (!ok) throw new ToolError("the player connection is down");
     this.client.live.noteValues(values, deck);
-    this.noteSent(values, deck);
+    // Values for an effect not loaded yet (a held start) are noted once it is current.
+    if (!effectId || this.current?.effectId === effectId) this.noteSent(values, deck);
   }
 
   /** The firmware VM starts every uniform at 0 (it ignores the manifest's
@@ -1577,13 +1804,7 @@ export class DeviceSession {
    * them. Send each declared uniform's value — its default, or `known` — right
    * after the submit, uncommitted (as the web app does after its own submit). */
   private async sendActivationValues(d: Deployed, known?: Map<number, number[]>): Promise<void> {
-    const held = new Map(
-      reassembleUniformValues(
-        [...(known ?? [])].map(([slot, value]) => ({ slot, value })),
-        d.uniforms,
-      ).map((v) => [v.slot, v.value]),
-    );
-    const values = d.uniforms.map((u) => ({ slot: u.slot, value: held.get(u.slot) ?? u.default }));
+    const values = startValues(d, known);
     if (values.length === 0) return;
     await this.run(async () => this.sendUniforms(values, false, d.deck));
   }
@@ -1687,7 +1908,287 @@ export class DeviceSession {
 
   /** Compile with this player's toolchain (no device traffic). */
   async compile(source: string): Promise<CompileOutcome> {
-    return compile(source, await this.getToolchain());
+    return compile(source, await this.getToolchain(), fxLimitsFor(this.features()));
+  }
+
+  // -- LED groups (docs/design/led-groups.md §5/§6) ----------------------------------
+
+  /** The host's copy of fixtures' groups (the hub's; groupsCache.ts). */
+  groupsCache: GroupsCache | undefined;
+  /** Modules this session already sent (skip re-sending: §5.1). */
+  private readonly modulesSent = new ModuleSendCache();
+  /** The last group link of each core (by import hash), for the deploy results. */
+  private readonly links = new Map<number, GroupLink>();
+
+  private get deviceName(): string {
+    return this.client.welcome?.deviceName || "this player";
+  }
+
+  /** This fixture's LED groups as the device stores them (with ITS groups_hash), from
+   * the pulled bundle; re-pulled when the device's hash moved (one small window checks).
+   * Written to the host's groups cache. */
+  async groupsInfo(refresh = false): Promise<DeviceGroupsInfo> {
+    let b = await this.mappingBundle(refresh);
+    if (!refresh && this.has("led_groups")) {
+      const peek = await this.run(() => this.client.peekStoredMap(64)).catch(() => null);
+      if (peek && (peek.groupsHash >>> 0) !== (b.groupsHash >>> 0)) b = await this.mappingBundle(true);
+    }
+    const g = b.groups;
+    const info: DeviceGroupsInfo = {
+      mapId: b.map?.mapId ?? "",
+      ledCount: b.map?.ledCount ?? 0,
+      groupsHash: b.groupsHash >>> 0,
+      groups: g && g.groups.length ? { mapId: g.mapId, groups: g.groups.map((x) => ({ ...x, ranges: [...x.ranges] })) } : null,
+    };
+    const mac = this.client.welcome?.mac;
+    if (mac) {
+      this.groupsCache?.put(mac, {
+        name: this.client.welcome?.deviceName ?? "",
+        mapId: info.mapId,
+        ledCount: info.ledCount,
+        groupsHash: info.groupsHash,
+        groups: info.groups ?? { mapId: info.mapId, groups: [] },
+      });
+    }
+    return info;
+  }
+
+  /** Before a core with group queries is loaded here (deck, hold, store, mesh share from
+   * this gateway): refuse on firmware that can't link it (D-705), else generate this
+   * fixture's group module and send it first, so the load links the first frame. A core
+   * without queries: nothing (null). A module the device holds already is not re-sent. */
+  async linkGroups(fxb: Uint8Array): Promise<GroupLink | null> {
+    const { importHash, imports } = coreImports(fxb);
+    if (imports.length === 0) return null;
+    if (!this.has("fx_link")) throw new ToolError(linkUnsupportedMessage(this.deviceName));
+    const gen = groupModuleGenerator(await this.getToolchain());
+    const plan1 = async (refresh: boolean) => {
+      const groups = await this.groupsInfo(refresh);
+      const target: LinkTarget = {
+        id: this.client.welcome?.mac || this.deviceName,
+        name: this.deviceName,
+        groups,
+        maxModuleBytes: maxModuleBytesFor(this.features()),
+      };
+      return { groups, plan: await planLinks(fxb, [target], gen) };
+    };
+    let { groups, plan } = await plan1(false);
+    let l = plan.perTarget[0]!;
+    if (this.modulesSent.needsSend(l)) {
+      try {
+        await this.run(() => this.client.submitModule(l.module!.fxm));
+      } catch (e) {
+        if (!(e instanceof ToolError && /stale_module/.test(e.message))) throw e;
+        // The device's groups changed under this host's copy: re-read them once.
+        ({ groups, plan } = await plan1(true));
+        l = plan.perTarget[0]!;
+        if (l.module && l.module.fxm.length) await this.run(() => this.client.submitModule(l.module!.fxm));
+      }
+      this.modulesSent.noteSent(l);
+    }
+    const m = l.module;
+    const link: GroupLink = {
+      importHash,
+      used: [...new Set(imports.map((i) => i.group))],
+      imports: imports.map((i) => ({ slot: i.slot, fn: i.fn, group: i.group })),
+      missing: l.missing,
+      dropped: l.dropped,
+      moduleBytes: m?.fxm.length ?? 0,
+      moduleHash: m?.moduleHash ?? 0,
+      encodings: Object.fromEntries((m?.slots ?? []).filter((x) => x.state === "ok").map((x) => [x.sym.slice(x.sym.indexOf(":") + 1), x.encoding])),
+      noGroups: groups.groups === null,
+      warnings: groupWarnings(plan),
+    };
+    this.links.set(importHash, link);
+    return link;
+  }
+
+  /** The deploy result's `groups` block for an effect just loaded here (§5.3): the link
+   * state read back with list_effects. Null for a core without group queries. */
+  async groupsResult(effectId: string, fxb: Uint8Array): Promise<Record<string, unknown> | null> {
+    const { importHash } = coreImports(fxb);
+    const l = importHash ? this.links.get(importHash) : undefined;
+    if (!l) return null;
+    let link = l.noGroups ? "no_groups" : "ok";
+    if (this.has("list_effects")) {
+      const list = await this.run(() => this.client.listEffects()).catch(() => null);
+      const e = list?.effects.find((x) => x.effectId === effectId && (x.importHash ?? 0) >>> 0 === importHash);
+      if (e && e.link !== undefined) {
+        const name = linkStateName(e.link);
+        link = name === "no_module" && l.noGroups ? "no_groups" : name;
+      }
+    }
+    return {
+      link,
+      module_bytes: l.moduleBytes,
+      module_hash: hex8(l.moduleHash),
+      missing: l.missing,
+      dropped: l.dropped,
+    };
+  }
+
+  /** Modules this gateway session sent to its mesh members (by member id). */
+  private readonly memberModulesSent = new ModuleSendCache();
+
+  /** Send each targeted mesh member its group module through this gateway (§5.2): their
+   * groups come from the host's cache (D-707; a member this host never connected to runs
+   * with empty groups, warned), byte-identical modules go together, <= 8 nodes a send. A
+   * member whose groups changed answers stale_module (reported; it runs with empty
+   * groups). `nodes` absent: every member the last get_mesh listed. */
+  async linkMembers(fxb: Uint8Array, nodes?: number[]): Promise<void> {
+    const { importHash, imports } = coreImports(fxb);
+    if (imports.length === 0) return;
+    const state = this.client.meshState;
+    const own = state?.node;
+    const ids =
+      nodes && nodes.length
+        ? nodes
+        : (state?.members ?? []).filter((m) => (m.firmware ?? 0) >>> 0 !== BRIDGE_FIRMWARE).map((m) => m.node);
+    const targets: LinkTarget[] = [];
+    for (const node of ids) {
+      if (node === own) continue;
+      const hit = this.groupsCache?.byNode(node);
+      targets.push({
+        id: hit?.id ?? `node:${node}`,
+        name: hit?.entry.name || `mesh node ${node.toString(16).padStart(4, "0")}`,
+        node,
+        groups: hit
+          ? {
+              mapId: hit.entry.mapId,
+              ledCount: hit.entry.ledCount,
+              groupsHash: hit.entry.groupsHash,
+              groups: hit.entry.groups.groups.length ? hit.entry.groups : null,
+            }
+          : null,
+        maxModuleBytes: maxModuleBytesFor(this.features()),
+      });
+    }
+    if (targets.length === 0) return;
+    const plan = await planLinks(fxb, targets, groupModuleGenerator(await this.getToolchain()));
+    const fresh: LinkPlan = { ...plan, perTarget: plan.perTarget.filter((l) => this.memberModulesSent.needsSend(l)) };
+    const rep = await this.run(() => sendModulesViaMesh(this.client, fresh));
+    for (const l of fresh.perTarget) {
+      if (!rep.stale.includes(l.target.name) && !rep.failed.some((f) => f.member === l.target.name)) this.memberModulesSent.noteSent(l);
+    }
+    const prior = this.links.get(importHash);
+    const warnings = [...plan.warnings, ...rep.warnings];
+    if (prior) this.links.set(importHash, { ...prior, warnings: [...new Set([...prior.warnings, ...warnings])] });
+    this.memberLinks.set(importHash, { targets: plan.perTarget, warnings, sends: rep.sends });
+  }
+
+  /** The last member module send of each core (by import hash), for deploy results. */
+  private readonly memberLinks = new Map<number, { targets: TargetLink[]; warnings: string[]; sends: number }>();
+
+  /** What linking `fxb` here (and through this gateway, to its members) did: per-target
+   * missing groups and the warning lines; undefined when it wasn't linked here. */
+  groupLinkOf(fxb: Uint8Array): { self?: GroupLink; members?: { name: string; missing: string[] }[]; warnings: string[] } | undefined {
+    const { importHash } = coreImports(fxb);
+    if (!importHash) return undefined;
+    const self = this.links.get(importHash);
+    const mem = this.memberLinks.get(importHash);
+    if (!self && !mem) return undefined;
+    return {
+      ...(self ? { self } : {}),
+      ...(mem ? { members: mem.targets.map((t) => ({ name: t.target.name, missing: t.missing })) } : {}),
+      warnings: [...new Set([...(self?.warnings ?? []), ...(mem?.warnings ?? [])])],
+    };
+  }
+
+  /** compile_effect's per-player `groups` block (§5.3): what the core queries and how it
+   * would link here, without sending anything. Null for a core without group queries. */
+  async groupsCompileView(fxb: Uint8Array): Promise<Record<string, unknown> | null> {
+    const { imports } = coreImports(fxb);
+    if (imports.length === 0) return null;
+    const view: Record<string, unknown> = {
+      used: [...new Set(imports.map((i) => i.group))],
+      imports: imports.map((i) => ({ slot: i.slot, fn: i.fn, group: i.group })),
+    };
+    if (!this.has("fx_link")) return { ...view, missing: "unknown", refused: linkUnsupportedMessage(this.deviceName) };
+    let groups: DeviceGroupsInfo;
+    try {
+      groups = await this.groupsInfo();
+    } catch {
+      return { ...view, missing: "unknown" };
+    }
+    const target: LinkTarget = {
+      id: this.client.welcome?.mac || this.deviceName,
+      name: this.deviceName,
+      groups,
+      maxModuleBytes: maxModuleBytesFor(this.features()),
+    };
+    const plan = await planLinks(fxb, [target], groupModuleGenerator(await this.getToolchain()));
+    const l = plan.perTarget[0]!;
+    const m = l.module;
+    return {
+      ...view,
+      missing: l.missing,
+      ...(l.dropped.length ? { dropped: l.dropped } : {}),
+      module_bytes: m?.fxm.length ?? 0,
+      encodings: Object.fromEntries((m?.slots ?? []).filter((x) => x.state === "ok").map((x) => [x.sym.slice(x.sym.indexOf(":") + 1), x.encoding])),
+      ...(plan.warnings.length ? { warnings: plan.warnings } : {}),
+    };
+  }
+
+  /** This fixture's group module for `fxb` (preview linking, compare_with_preview): what
+   * linkGroups would send, without sending it. Null without group queries. */
+  async groupModuleFor(
+    fxb: Uint8Array,
+  ): Promise<{ fxm: Uint8Array; moduleHash: number; groupsHash: number; missing: string[]; notes: string[] } | null> {
+    if (coreImports(fxb).imports.length === 0) return null;
+    const groups = await this.groupsInfo();
+    const target: LinkTarget = { id: this.deviceName, name: this.deviceName, groups, maxModuleBytes: maxModuleBytesFor(this.features()) };
+    const plan = await planLinks(fxb, [target], groupModuleGenerator(await this.getToolchain()));
+    const l = plan.perTarget[0]!;
+    const m = l.module;
+    return {
+      fxm: m?.fxm ?? new Uint8Array(0),
+      moduleHash: m?.moduleHash ?? 0,
+      groupsHash: groups.groupsHash,
+      missing: l.missing,
+      notes: plan.warnings.filter((w) => !w.startsWith("group '")),
+    };
+  }
+
+  /** This fixture's groups for get_groups (§6). */
+  async getGroups(): Promise<Record<string, unknown>> {
+    const g = await this.groupsInfo();
+    return groupsView(g);
+  }
+
+  /** Write this fixture's groups (set_groups, §6): validated and normalized, then
+   * submit_groups (the device drops its old modules), the host cache updated, and the
+   * loaded group effects relinked at once (D-708). `null`: clear them. */
+  async setGroups(doc: LedGroupsDoc | null): Promise<Record<string, unknown>> {
+    this.assertUnlocked();
+    if (!this.has("led_groups")) {
+      throw new ToolError(`${this.deviceName}: update the firmware to store groups (this firmware has no LED groups)`);
+    }
+    const before = await this.groupsInfo();
+    const ledCount = before.ledCount;
+    if (!before.mapId) throw new ToolError(`${this.deviceName} has no stored map: map it in the app first`);
+    let sent: LedGroupsDoc | null = null;
+    if (doc && doc.groups.length > 0) {
+      const d = normalizeGroups({ mapId: before.mapId, groups: doc.groups });
+      const issues = validateGroups(d, ledCount);
+      if (issues.length) throw new ToolError(`the groups aren't valid:\n${issues.map((i) => `- ${i.msg}`).join("\n")}`);
+      await this.run(() => this.client.submitGroups(d));
+      sent = d;
+    } else {
+      await this.run(() => this.client.clearGroups());
+    }
+    this.modulesSent.forget(this.client.welcome?.mac || this.deviceName);
+    const after = await this.groupsInfo(true);
+    const gen = groupModuleGenerator(await this.getToolchain());
+    const relinked = await this.run(() =>
+      relinkAfterGroupsChange(this.client, sent ?? { mapId: before.mapId, groups: [] }, gen, ledCount),
+    ).catch((e: unknown) => ({ decks: [], skipped: `relink failed: ${(e as Error).message}` }) as RelinkReport);
+    return { ...groupsView(after), relinked };
+  }
+
+  /** Upload an effect (client.submitEffect), its group module first (linkGroups). */
+  private async submitFx(effectId: string, fxb: Uint8Array, activate = true, deck = 0, hold = false): Promise<void> {
+    await this.linkGroups(fxb);
+    await this.run(() => this.client.submitEffect(effectId, fxb, activate, deck, hold));
   }
 
   /** Compile, then upload + (optionally) activate on deck A (the persisted deck).
@@ -1703,7 +2204,7 @@ export class DeviceSession {
       throw new ToolError(`the effect doesn't compile:\n${d}`);
     }
     const wasLive = activate ? this.liveDeck() : 0;
-    await this.run(() => this.client.submitEffect(effectId, c.fxb, activate));
+    await this.submitFx(effectId, c.fxb, activate);
     if (activate) {
       this.activatedAt = performance.now();
       this.effectGen++;
@@ -1715,7 +2216,608 @@ export class DeviceSession {
       this.live = 0;
       await this.sendActivationValues(this.current);
     }
-    return { effect_id: effectId, bytecode_bytes: c.bytecodeBytes, uniforms: c.uniforms.map((u) => u.name) };
+    const groups = await this.groupsResult(effectId, c.fxb);
+    return {
+      effect_id: effectId,
+      bytecode_bytes: c.bytecodeBytes,
+      uniforms: c.uniforms.map((u) => u.name),
+      ...(groups ? { groups } : {}),
+    };
+  }
+
+  /**
+   * Step 1 of a deploy that starts on several players at once (D-650): load the effect
+   * onto the IDLE deck without showing it — the running effect keeps playing untouched —
+   * with its default uniform values. Deck B (the usual idle deck) takes it parked, so its
+   * state starts at the switch, on every player at once. Deck A (idle only while deck B
+   * shows) takes it running unseen behind the crossfade: a parked deck-A upload is
+   * persisted parked and would come back dark after a reboot. Nothing running: deck B
+   * too (an effect loaded on deck A would show at once). Changes nothing this session
+   * tracks until {@link startDeploy}: if the start never comes, the running effect stays.
+   */
+  async cueDeploy(effectId: string, source: string, compiled: CompileOutcome): Promise<DeployCue> {
+    this.assertUnlocked();
+    this.requireDecks();
+    if (!compiled.ok) throw new ToolError("the effect doesn't compile");
+    const t0 = performance.now();
+    const st = await this.deckStatus();
+    const rtt = this.has("list_effects") ? performance.now() - t0 : 0;
+    const from = st.live;
+    const fromPos = from === 1 ? 1 : 0;
+    // A half-way crossfade left by the app: settle on the showing side first (as a
+    // crossfade_to cue does), so the idle deck really is unseen.
+    if (from !== null && Math.abs(this.crossfadePosition() - fromPos) > 1e-3) await this.snapCrossfade(fromPos);
+    const outgoing =
+      from === null
+        ? null
+        : this.current?.deck === from && this.current.effectId === st.decks[from]!.effect_id
+          ? this.current
+          : await this.deviceHeld(from);
+    const common = {
+      effectId,
+      from,
+      bytecodeBytes: compiled.bytecodeBytes,
+      uniformNames: compiled.uniforms.map((u) => u.name),
+      rttMs: Math.max(rtt, this.clock?.rttMs ?? 0),
+      outgoing,
+    };
+    // Held for deck A (D-680): the start loads it there on its frame, the running effect
+    // playing until then. A player that can't hold it now (a mesh share staged, no heap)
+    // takes the idle deck as before.
+    if (this.has("fx_hold")) {
+      try {
+        await this.submitFx(effectId, compiled.fxb, true, 0, true);
+        const incoming: Deployed = { effectId, fxb: compiled.fxb, deck: 0, source, uniforms: compiled.uniforms, values: new Map() };
+        return { ...common, deck: 0, parked: false, held: true, incoming };
+      } catch (e) {
+        if (!(e instanceof ToolError && /\b(busy|no_memory)\b/.test(e.message))) throw e;
+      }
+    }
+    const deck: Deck = from === 1 ? 0 : 1;
+    const parked = deck === 1;
+    try {
+      await this.submitFx(effectId, compiled.fxb, !parked, deck);
+    } catch (e) {
+      if (e instanceof ToolError && /too large|effect_too_large/.test(e.message)) throw new DeckRoomError(e.message);
+      throw e;
+    }
+    const incoming: Deployed = { effectId, fxb: compiled.fxb, deck, source, uniforms: compiled.uniforms, values: new Map() };
+    await this.sendActivationValues(incoming);
+    return { ...common, deck, parked, held: false, incoming };
+  }
+
+  /**
+   * Step 2: switch to the cued effect — at `at` on the shared time base (every message
+   * of the switch lands on the same frame), else on arrival. A parked deck starts
+   * running and the crossfade cuts to it on that frame: no dark frame, no blend. The
+   * effect that was showing stays loaded on its deck: the rollback target.
+   */
+  async startDeploy(cue: DeployCue, at?: Scheduled): Promise<{ deck: "A" | "B"; scheduled: boolean }> {
+    this.assertUnlocked();
+    const t = this.applyAtMs(at);
+    if (cue.held) {
+      // Its start values (the VM starts every uniform at 0): scheduled for the instant
+      // ("fx_values_for": applied right after the load, on its frame, never on the
+      // outgoing effect). The set_effect naming it is its start; without a time the player
+      // loads it before answering, and the values follow, as after any upload.
+      const values = startValues(cue.incoming);
+      const timedValues = t !== undefined && this.has("fx_values_for");
+      if (timedValues && values.length) await this.run(async () => this.sendUniforms(values, false, 0, t, cue.effectId));
+      await this.run(() => this.client.setEffect(cue.effectId, 0, t));
+      if (!timedValues && values.length) await this.run(async () => this.sendUniforms(values, false, 0));
+      // A crossfade left on deck B cuts back on the same frame (after the load).
+      if (cue.from === 1 || this.crossfadePosition() > 1e-3) await this.snapCrossfade(0, undefined, t);
+    } else {
+      if (cue.parked) await this.run(() => this.client.setEffect(cue.effectId, cue.deck, t));
+      await this.snapCrossfade(cue.deck === 1 ? 1 : 0, undefined, t);
+    }
+    this.effectGen++;
+    this.activatedAt = performance.now();
+    // A held load overwrote deck A: the previous effect stays loaded only on deck B.
+    this.previous = cue.outgoing ? { ...cue.outgoing, onDevice: !cue.held || cue.outgoing.deck === 1 } : null;
+    this.current = { ...cue.incoming, onDevice: false };
+    this.live = cue.deck;
+    return { deck: cue.deck === 1 ? "B" : "A", scheduled: t !== undefined };
+  }
+
+  /**
+   * Step 3, when the effect started on deck B: put it on deck A too, the deck a reboot
+   * resumes (and the one the JIT compiles). It is uploaded there running, unseen behind
+   * the crossfade, with the same uniform values. `move` (an effect without `state` or
+   * buffers): its output is a function of time, uniforms and the LED alone, so the copy
+   * on A shows exactly what B does — cut to it and clear deck B; nothing visible
+   * changes. Without `move` (an effect with state, which a cut would restart: a jump) it
+   * keeps showing on deck B, and the copy on A is only what a reboot brings back. Either
+   * way the effect that ran before is overwritten on deck A, so rollback re-uploads it
+   * (as after any deploy). Throws when deck A can't take it (it stays on deck B alone,
+   * the previous effect still on deck A).
+   */
+  async settleOnDeckA(effectId: string, move: boolean): Promise<void> {
+    this.assertUnlocked();
+    const cur = this.current;
+    if (!cur || cur.deck !== 1 || cur.effectId !== effectId || !cur.fxb || this.liveDeck() !== 1) {
+      throw new ToolError(`${effectId} isn't the effect showing on deck B`);
+    }
+    const fxb = cur.fxb;
+    await this.submitFx(effectId, fxb, true, 0);
+    // Deck A no longer holds the effect that ran before.
+    this.previous = this.previous ? { ...this.previous, onDevice: false } : null;
+    const onA: Deployed = { ...cur, deck: 0, onDevice: false, values: new Map() };
+    await this.sendActivationValues(onA, cur.values);
+    if (!move) return;
+    await this.snapCrossfade(0);
+    this.current = onA;
+    this.live = 0;
+    this.effectGen++;
+    // Deck B: the first "" parks it, the second clears it (frees its buffers and the
+    // video-texture region it shares).
+    await this.run(() => this.client.setEffect("", 1));
+    await this.run(() => this.client.setEffect("", 1));
+  }
+
+  // -- through a mesh gateway (meshDeploy.ts; docs/design/synced-show.md "Deploys") ----
+
+  /** The next op id this session puts on a mesh_send (below the gateway's own, 0x4000_0000
+   * up, and clear of its catch-up ops). */
+  private meshOpNext = 0;
+  private meshOpId(): number {
+    this.meshOpNext = (this.meshOpNext + 1) & 0x0fff_ffff;
+    return (0x1000_0000 | this.meshOpNext) >>> 0;
+  }
+
+  /**
+   * Share an effect with this fixture's mesh (M6 `mesh_send{submit_effect}`), and wait for
+   * the gateway's per-member answer (its pushed mesh.result). `o` as MeshShareOptions:
+   * deck, activate, nodes, hold (a cue), applyAtMs (a timed switch). The direct reply (the
+   * load's result_ready, or a refusal: MeshSendRefused) is awaited on the session's queue;
+   * the members' answer after it, off the queue.
+   */
+  async meshShare(effectId: string, fxb: Uint8Array, o: MeshShareOptions, timeoutMs = 20_000): Promise<MeshResultInfo> {
+    // Group modules first (§5.2): the gateway's own directly, each member's through the
+    // mesh, before the share loads the core anywhere.
+    await this.linkGroups(fxb);
+    await this.linkMembers(fxb, o.nodes);
+    const opId = this.meshOpId();
+    let off: () => void = () => undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const answered = new Promise<MeshResultInfo>((resolve, reject) => {
+      timer = setTimeout(() => {
+        off();
+        reject(new ToolError(`the mesh gateway sent no members' answer for the effect within ${Math.round(timeoutMs / 1000)} s`));
+      }, timeoutMs);
+      off = this.client.onMeshResult((r) => {
+        if ((r.opId ?? 0) >>> 0 !== opId) return;
+        clearTimeout(timer);
+        off();
+        resolve(r);
+      });
+    });
+    answered.catch(() => undefined);
+    try {
+      await this.run(() => this.client.meshShareEffect(effectId, fxb, { ...o, opId, wantReply: true }));
+    } catch (e) {
+      clearTimeout(timer);
+      off();
+      throw e;
+    }
+    const r = await answered;
+    const err = meshResultError(r);
+    if (err) throw new ToolError(`the mesh gateway: ${err}`);
+    return r;
+  }
+
+  /** Relay one small change to this fixture's mesh (`mesh_send`), the gateway applying it
+   * too, and return the members' answers. With `applyAtMs` in `msg` it lands on that frame
+   * everywhere (lead 0: the gateway leaves it alone); without, `leadMs` ahead on the show
+   * clock. */
+  async meshControl(msg: { type: string } & Record<string, unknown>, targets: { nodes?: number[] }, leadMs = MESH_LEAD_MS): Promise<MeshResultInfo> {
+    const r = await this.run(() =>
+      this.client.meshSend(msg as unknown as ClientMessage, {
+        ...(targets.nodes?.length ? { nodes: targets.nodes } : {}),
+        leadMs: msg["applyAtMs"] !== undefined ? 0 : leadMs,
+        timeoutMs: 2500,
+      }),
+    );
+    const err = meshResultError(r);
+    if (err) throw new ToolError(`the mesh gateway: ${err}`);
+    return r;
+  }
+
+  /** Relay `values` for `deck` to the mesh (and this fixture), as many set_uniforms as
+   * one mesh packet each takes ({@link meshUniformMessages}); `o` as there. Returns the
+   * last one's answers (undefined: no values). */
+  async meshSendValues(
+    values: readonly UniformValueFlat[],
+    deck: Deck,
+    targets: { nodes?: number[] },
+    o: { effectId?: string; applyAtMs?: number } = {},
+  ): Promise<MeshResultInfo | undefined> {
+    let r: MeshResultInfo | undefined;
+    for (const m of meshUniformMessages(values, deck, o)) r = await this.meshControl(m, targets);
+    return r;
+  }
+
+  /**
+   * deploy_effect's step 1 on a mesh (meshDeploy.ts): load the effect on every targeted
+   * member through this fixture without showing it, as {@link cueDeploy} does on one
+   * player. A gateway with "mesh_cue" holds it (every member fetches it; nothing loads)
+   * for a switch straight onto deck A at the shared instant: the deck a reboot resumes and
+   * the JIT compiles, so there is no deck-B detour (desk D-680) — unless deck B is showing,
+   * when it loads on deck A at once, unseen, and the switch is the crossfade cut. An older
+   * gateway shares it onto the idle deck of every member (deck B parked, or deck A
+   * running unseen), as cueDeploy does; the switch is then relayed set_effect +
+   * set_crossfade. `cued` is each member's answer (OK: holds it / loaded it).
+   */
+  async meshCueDeploy(effectId: string, source: string, compiled: CompileOutcome, targets: { nodes?: number[] }): Promise<MeshDeployCue> {
+    this.assertUnlocked();
+    this.requireDecks();
+    if (!compiled.ok) throw new ToolError("the effect doesn't compile");
+    const t0 = performance.now();
+    const st = await this.deckStatus();
+    const rtt = this.has("list_effects") ? performance.now() - t0 : 0;
+    const from = st.live;
+    const fromPos = from === 1 ? 1 : 0;
+    if (from !== null && Math.abs(this.crossfadePosition() - fromPos) > 1e-3) {
+      await this.meshControl({ type: "set_crossfade", position: fromPos, mode: this.crossfadeMode() }, targets);
+      this.xf = fromPos;
+    }
+    const held = deviceHasMeshCue(this.client.welcome as unknown as { features?: string[] }) && from !== 1;
+    const deck: Deck = held || from === 1 ? 0 : 1;
+    const parked = !held && deck === 1;
+    const outgoing =
+      from === null
+        ? null
+        : this.current?.deck === from && this.current.effectId === st.decks[from]!.effect_id
+          ? this.current
+          : await this.deviceHeld(from);
+    let r: MeshResultInfo;
+    try {
+      r = await this.meshShare(effectId, compiled.fxb, { deck, activate: !parked, ...(held ? { hold: true } : {}), ...targets });
+    } catch (e) {
+      if (e instanceof ToolError && /too large|effect_too_large/.test(e.message)) throw new DeckRoomError(e.message);
+      throw e;
+    }
+    const incoming: Deployed = { effectId, fxb: compiled.fxb, deck, source, uniforms: compiled.uniforms, values: new Map() };
+    return {
+      effectId,
+      kind: held ? "held" : "deck",
+      deck,
+      parked,
+      from,
+      bytecodeBytes: compiled.bytecodeBytes,
+      uniformNames: compiled.uniforms.map((u) => u.name),
+      rttMs: Math.max(rtt, this.clock?.rttMs ?? 0),
+      targets,
+      cued: r,
+      incoming,
+      outgoing,
+    };
+  }
+
+  /**
+   * Step 2 on a mesh: switch every member at `at` on the shared time base (the mesh's
+   * show clock maps the gateway's time base, mesh.md §6.3, so one apply_at holds for the
+   * gateway, its members and every standalone lamp). A held cue: the timed share of the
+   * same effect (no fetch: they hold it). A deck cue: set_effect on the parked deck, then
+   * (once acknowledged: a member that missed it must not be cut to a parked, dark deck)
+   * the crossfade cut, both relayed with that apply_at. `switched` is each member's answer
+   * to the switch (late: it loaded after the instant).
+   */
+  async meshStartDeploy(
+    cue: MeshDeployCue,
+    at?: Scheduled,
+    o: { values?: readonly UniformValueFlat[]; valuesFor?: boolean } = {},
+  ): Promise<{ deck: "A" | "B"; scheduled: boolean; switched: MeshResultInfo; values?: "with the switch" | "before the switch" | "after the switch" }> {
+    this.assertUnlocked();
+    const t = this.applyAtMs(at);
+    const timed = t !== undefined ? { applyAtMs: t } : {};
+    const mode = this.crossfadeMode();
+    // Start values: always with a timed switch that can carry them; otherwise only when
+    // they aren't the effect's defaults, which a load starts with anyway.
+    const values = o.values ?? [];
+    const plain = !values.some((v) => {
+      const u = cue.incoming.uniforms.find((x) => x.slot === v.slot);
+      return !u || JSON.stringify(v.value) !== JSON.stringify(u.default);
+    });
+    let how: "with the switch" | "before the switch" | "after the switch" | undefined;
+    let switched: MeshResultInfo;
+    if (cue.kind === "held") {
+      // The start values (D-687) ride the switch: scheduled for its instant and for this
+      // effect only, so every member (and this fixture) applies them right after the load,
+      // on the same frame ("fx_values_for"). Without that they'd land on the outgoing
+      // effect first: they go once the members answered the switch instead.
+      const withSwitch = values.length > 0 && t !== undefined && o.valuesFor === true;
+      if (withSwitch) {
+        await this.meshSendValues(values, 0, cue.targets, { effectId: cue.effectId, applyAtMs: t });
+        how = "with the switch";
+      }
+      switched = await this.meshShare(cue.effectId, cue.incoming.fxb!, { deck: 0, activate: true, ...timed, ...cue.targets });
+      if (values.length > 0 && !withSwitch && !plain) {
+        await this.meshSendValues(values, 0, cue.targets, o.valuesFor ? { effectId: cue.effectId } : {});
+        how = "after the switch";
+      }
+    } else {
+      // Loaded on the idle deck already: its start values go there before the switch.
+      if (values.length > 0 && !plain) {
+        await this.meshSendValues(values, cue.deck, cue.targets, o.valuesFor ? { effectId: cue.effectId } : {});
+        how = "before the switch";
+      }
+      let targets = cue.targets;
+      let started: MeshResultInfo | undefined;
+      if (cue.parked) {
+        started = await this.meshControl({ type: "set_effect", effectId: cue.effectId, deck: cue.deck, ...timed }, cue.targets);
+        const all = started.members ?? [];
+        const acked = all.filter((m) => String(m.status ?? "MESH_MEMBER_OK") === "MESH_MEMBER_OK").map((m) => m.node);
+        if (acked.length < all.length && acked.length <= 8) targets = { nodes: acked };
+      }
+      const cut = await this.meshControl({ type: "set_crossfade", position: cue.deck === 1 ? 1 : 0, mode, ...timed }, targets);
+      // A member that didn't take the set_effect got no cut either: it shows what it did.
+      switched = started ? { ...cut, members: started.members ?? [] } : cut;
+      this.xf = cue.deck === 1 ? 1 : 0;
+      this.xfMode = mode;
+    }
+    this.effectGen++;
+    this.activatedAt = performance.now();
+    // Held: deck A's effect was replaced on every device (no rollback target there).
+    this.previous = cue.outgoing ? { ...cue.outgoing, onDevice: !(cue.kind === "held" && cue.outgoing.deck === 0) } : null;
+    this.current = { ...cue.incoming, onDevice: false };
+    if (values.length) noteChunks(this.current.values, values);
+    this.live = cue.deck;
+    return { deck: cue.deck === 1 ? "B" : "A", scheduled: t !== undefined, switched, ...(how ? { values: how } : {}) };
+  }
+
+  /** The start values of a cued effect (its defaults, or `known` ones: a rollback's). */
+  cueValues(cue: MeshDeployCue | DeployCue, known?: Map<number, number[]>): UniformValueFlat[] {
+    return startValues(cue.incoming, known);
+  }
+
+  /**
+   * Step 3 on a mesh, after an older gateway's switch to deck B: as {@link settleOnDeckA},
+   * through the mesh. The copy on deck A is a share loaded at once (unseen: deck B shows);
+   * `move` (no state, no buffers) then cuts to it and clears deck B. Returns the share's
+   * answers.
+   */
+  async meshSettleOnDeckA(cue: MeshDeployCue, move: boolean): Promise<MeshResultInfo> {
+    this.assertUnlocked();
+    const cur = this.current;
+    if (!cur || cur.deck !== 1 || cur.effectId !== cue.effectId || !cur.fxb) throw new ToolError(`${cue.effectId} isn't the effect showing on deck B`);
+    const r = await this.meshShare(cue.effectId, cur.fxb, { deck: 0, activate: true, ...cue.targets });
+    this.previous = this.previous ? { ...this.previous, onDevice: false } : null;
+    if (!move) return r;
+    await this.meshControl({ type: "set_crossfade", position: 0, mode: this.crossfadeMode() }, cue.targets);
+    this.xf = 0;
+    this.current = { ...cur, deck: 0, onDevice: false, values: new Map() };
+    this.live = 0;
+    this.effectGen++;
+    // Deck B: the first "" parks it, the second clears it (as settleOnDeckA).
+    await this.meshControl({ type: "set_effect", effectId: "", deck: 1 }, cue.targets);
+    await this.meshControl({ type: "set_effect", effectId: "", deck: 1 }, cue.targets);
+    return r;
+  }
+
+  /**
+   * rollback_effect on a mesh (D-686), step 1, through this fixture: get the effect that
+   * ran before the last deploy or crossfade ready on every targeted member, showing
+   * nothing new yet. Still loaded on the other deck of every member (after crossfade_to):
+   * nothing to load, the start fades back to it. Otherwise its bytecode is shared again
+   * exactly as deploy_effect does ({@link meshCueDeploy}: held for a switch straight onto
+   * deck A, or on the idle deck), and the start switches to it with its last-known values.
+   * With nothing to restore the start turns the effect off.
+   */
+  async meshRollbackCue(targets: { nodes?: number[] }): Promise<MeshRollback> {
+    this.assertUnlocked();
+    const prev = this.previous;
+    if (prev?.onDevice && this.decksUsable()) return { kind: "fade", prev, rttMs: this.clock?.rttMs ?? 0 };
+    if (prev?.fxb && this.decksUsable()) {
+      const compiled: CompileOutcome = {
+        ok: true,
+        diagnostics: [],
+        warnings: undefined,
+        uniforms: prev.uniforms,
+        bytecodeBytes: prev.fxb.length,
+        textures: [],
+        fxb: prev.fxb,
+      };
+      const cue = await this.meshCueDeploy(prev.effectId, prev.source ?? "", compiled, targets);
+      return { kind: "share", prev, cue, rttMs: cue.rttMs };
+    }
+    return { kind: "off", rttMs: this.clock?.rttMs ?? 0 };
+  }
+
+  /**
+   * rollback_effect on a mesh, step 2: at `at` on the shared time base (every member and
+   * every other mesh and lamp rolled back together), fade back over `seconds` (one glide
+   * with `glide`), or switch to the re-shared effect with its last-known values as start
+   * values (riding the switch with `valuesFor`, as a deploy's: D-687), or turn it off.
+   * Returns what happened and the members' answers to the switch.
+   */
+  async meshRollbackStart(
+    r: MeshRollback,
+    targets: { nodes?: number[] },
+    at: Scheduled | undefined,
+    o: { seconds: number; glide: boolean; valuesFor: boolean },
+  ): Promise<{ restored: string | null; how: string; deck?: "A" | "B"; members?: MeshResultInfo; note?: string }> {
+    this.assertUnlocked();
+    this.effectGen++;
+    this.activatedAt = performance.now();
+    const t = this.applyAtMs(at);
+    if (r.kind === "fade") {
+      const prev = r.prev;
+      await this.meshControl({ type: "set_effect", effectId: prev.effectId, deck: prev.deck, ...(t !== undefined ? { applyAtMs: t } : {}) }, targets);
+      const f = await this.meshFadeCrossfade(prev.deck === 1 ? 1 : 0, o.seconds, targets, {
+        curve: "ease",
+        glide: o.glide,
+        ...(at ? { at } : {}),
+      });
+      this.swapIfParked(prev.deck);
+      this.live = prev.deck;
+      return {
+        restored: prev.effectId,
+        deck: prev.deck === 1 ? "B" : "A",
+        how: o.seconds > 0 ? `faded back over ${o.seconds} s${f.glide ? " (one glide on every lamp)" : ""}` : "switched back",
+        members: f.members,
+      };
+    }
+    if (r.kind === "share") {
+      const st = await this.meshStartDeploy(r.cue, at, { values: startValues(r.cue.incoming, r.prev.values), valuesFor: o.valuesFor });
+      let note: string | undefined;
+      if (st.deck === "B") {
+        // As a deploy that started on deck B: a copy on deck A is what a reboot brings back.
+        try {
+          await this.meshSettleOnDeckA(r.cue, false);
+        } catch (e) {
+          note = `it runs on FX deck B; deck A couldn't take a copy (${(e as Error).message}), so a reboot brings back the effect before it`;
+        }
+      }
+      return {
+        restored: r.prev.effectId,
+        deck: st.deck,
+        how: `shared again through the gateway and switched to ${st.scheduled ? "on one scheduled frame" : "together"}${st.values ? ` (its last values ${st.values})` : ""}`,
+        members: st.switched,
+        ...(note ? { note } : {}),
+      };
+    }
+    const members = await this.meshControl({ type: "set_effect", effectId: "", deck: 0, ...(t !== undefined ? { applyAtMs: t } : {}) }, targets);
+    this.current = null;
+    return { restored: null, how: "turned off", members, note: "no earlier effect was deployed by this bridge; the effect was turned off" };
+  }
+
+  /**
+   * crossfade_to's cue on a mesh: as {@link cueCrossfade}, through this fixture. The new
+   * effect is shared onto the idle deck of every member, running unseen behind the
+   * crossfade (deck B too: a mesh share loads either deck); without new source the effect
+   * already waiting there is selected with a relayed set_effect. Uniforms go as one relayed
+   * set_uniforms (it must fit one mesh packet). `members`: the members' answers.
+   */
+  async meshCueCrossfade(
+    effectId: string,
+    source: string | undefined,
+    compiled: CompileOutcome | undefined,
+    targets: { nodes?: number[] },
+    uniforms?: Record<string, UniformInput>,
+    opts: { reuseLoaded?: boolean } = {},
+  ): Promise<CueResult & { members: MeshResultInfo }> {
+    this.assertUnlocked();
+    this.requireDecks();
+    this.effectGen++;
+    const st = await this.deckStatus();
+    const from: Deck = st.live ?? 1;
+    const to: Deck = st.live === null ? 0 : from === 0 ? 1 : 0;
+    const fromPos = from === 0 ? 0 : 1;
+    if (st.live !== null && Math.abs(this.crossfadePosition() - fromPos) > 1e-3) {
+      await this.meshControl({ type: "set_crossfade", position: fromPos, mode: this.crossfadeMode() }, targets);
+      this.xf = fromPos;
+    }
+    const outgoing =
+      st.live === null
+        ? null
+        : this.current?.deck === from && this.current.effectId === st.decks[from]!.effect_id
+          ? this.current
+          : await this.deviceHeld(from);
+    if (compiled && opts.reuseLoaded && st.decks[to]!.effect_id === effectId) compiled = undefined;
+    let incoming: Deployed;
+    let members: MeshResultInfo;
+    if (compiled) {
+      if (!compiled.ok) throw new ToolError("the effect doesn't compile");
+      members = await this.meshShare(effectId, compiled.fxb, { deck: to, activate: true, ...targets });
+      incoming = { effectId, fxb: compiled.fxb, deck: to, uniforms: compiled.uniforms, values: new Map() };
+      if (source !== undefined) incoming.source = source;
+    } else {
+      if (st.decks[to]!.effect_id !== effectId) {
+        throw new ToolError(`"${effectId}" isn't loaded on the idle deck ${to === 1 ? "B" : "A"} (it holds ${st.decks[to]!.effect_id ?? "nothing"}): pass its source`);
+      }
+      members = await this.meshControl({ type: "set_effect", effectId, deck: to }, targets);
+      incoming =
+        (this.previous?.onDevice && this.previous.deck === to ? this.previous : null) ??
+        (await this.deviceHeld(to)) ?? { effectId, fxb: undefined, deck: to, uniforms: [], values: new Map() };
+    }
+    if (uniforms && Object.keys(uniforms).length) {
+      const a = await this.activeEffect(to);
+      const wire = resolve(a.uniforms, uniforms);
+      await this.meshSendValues(wire, to, targets);
+      noteChunks(incoming.values, wire);
+    }
+    this.previous = outgoing ? { ...outgoing, onDevice: true } : this.previous?.deck === from ? this.previous : null;
+    this.current = { ...incoming, onDevice: false };
+    if (st.live === null) {
+      await this.meshControl({ type: "set_crossfade", position: 0, mode: this.crossfadeMode() }, targets);
+      this.xf = 0;
+    }
+    return {
+      from_deck: from,
+      to_deck: to,
+      outgoing: outgoing?.effectId ?? null,
+      incoming: effectId,
+      uploaded: compiled !== undefined,
+      ...(compiled ? { bytecode_bytes: compiled.bytecodeBytes } : {}),
+      from: st.live === null ? 0 : fromPos,
+      to: to === 1 ? 1 : 0,
+      members,
+    };
+  }
+
+  /**
+   * crossfade_to's fade on a mesh: as {@link fadeCrossfade}, through this fixture. With
+   * `glide` (every targeted member runs this gateway's firmware, which has "xf_ramp":
+   * meshDeploy.ts) it is ONE relayed glide every member and this fixture advance on every
+   * frame from the same scheduled instant (frame-smooth, the same mix on the same frame
+   * everywhere), then the end position at the end instant. Otherwise each step is a relayed
+   * set_crossfade scheduled on the shared time base, acknowledged by the members before
+   * the next, so the step rate is what the mesh carries (at most `hz`, default 30). Returns
+   * the last message's answers.
+   */
+  async meshFadeCrossfade(
+    target: number,
+    seconds: number,
+    targets: { nodes?: number[] },
+    opts: {
+      curve?: Curve;
+      mode?: number;
+      t0?: number;
+      from?: number;
+      hz?: number;
+      at?: Scheduled;
+      sleep?: (ms: number) => Promise<void>;
+      glide?: boolean;
+    } = {},
+  ): Promise<{ from: number; to: number; seconds: number; steps: number; glide?: boolean; members: MeshResultInfo }> {
+    this.assertUnlocked();
+    this.requireDecks();
+    if (!(seconds >= 0 && seconds <= 600)) throw new ToolError("seconds must be within 0..600");
+    const mode = opts.mode ?? this.crossfadeMode();
+    const from = opts.from ?? this.crossfadePosition();
+    const at = opts.at && this.canApplyAt() ? opts.at : undefined;
+    const t0 = at?.atHubMs ?? opts.t0 ?? performance.now();
+    const lead = at ? (at.leadMs ?? Math.max(0, t0 - performance.now())) : 0;
+    const hz = Math.max(1, Math.min(opts.hz ?? 30, 30));
+    const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+    const curve = opts.curve ?? "ease";
+    if (seconds > 0 && opts.glide) {
+      const r = await this.glideCrossfade(target, seconds, { curve, mode, from, t0, lead, sleep, ...(at ? { at } : {}) }, (m) => this.meshControl(m, targets));
+      this.live = target >= 0.5 ? 1 : 0;
+      return { from: +from.toFixed(3), to: target, seconds, steps: r.steps, glide: true, members: r.sent as MeshResultInfo };
+    }
+    let steps = 0;
+    if (seconds > 0) {
+      for (;;) {
+        const tStep = performance.now();
+        const u = (tStep + lead - t0) / (seconds * 1000);
+        if (u >= 1) break;
+        const pos = from + (target - from) * curveAt(curve, u);
+        const stepAt = at ? applyAtOf(at, tStep + lead) : undefined;
+        await this.meshControl({ type: "set_crossfade", position: pos, mode, ...(stepAt !== undefined ? { applyAtMs: stepAt } : {}) }, targets);
+        this.xf = pos;
+        steps++;
+        const wait = 1000 / hz - (performance.now() - tStep);
+        if (wait > 0) await sleep(wait);
+      }
+    }
+    const endAt = at ? applyAtOf(at, t0 + seconds * 1000) : undefined;
+    const members = await this.meshControl({ type: "set_crossfade", position: target, mode, ...(endAt !== undefined ? { applyAtMs: endAt } : {}) }, targets);
+    this.xf = Math.min(1, Math.max(0, target));
+    this.xfMode = mode;
+    this.live = target >= 0.5 ? 1 : 0;
+    return { from: +from.toFixed(3), to: target, seconds, steps: steps + 1, members };
   }
 
   /** Select the active effect ("off" clears it). An id activates the effect
@@ -1779,7 +2881,7 @@ export class DeviceSession {
     }
     if (prev?.fxb) {
       const fxb = prev.fxb;
-      await this.run(() => this.client.submitEffect(prev.effectId, fxb, true));
+      await this.submitFx(prev.effectId, fxb, true);
       if (this.decksUsable() && (this.liveDeck() === 1 || (this.xf ?? 0) > 0)) await this.snapCrossfade(0);
       const outgoing = this.current;
       this.current = { ...prev, deck: 0, onDevice: false };
@@ -1933,7 +3035,7 @@ export class DeviceSession {
     if (compiled) {
       if (!compiled.ok) throw new ToolError("the effect doesn't compile");
       try {
-        await this.run(() => this.client.submitEffect(effectId, compiled.fxb, true, to));
+        await this.submitFx(effectId, compiled.fxb, true, to);
       } catch (e) {
         if (e instanceof ToolError && /too large|effect_too_large/.test(e.message)) {
           throw new ToolError(
@@ -2027,7 +3129,7 @@ export class DeviceSession {
       const d = c.diagnostics.map((x) => `${x.line}:${x.col}: ${x.msg}`).join("\n");
       throw new ToolError(`the effect doesn't compile:\n${d}`);
     }
-    await this.run(() => this.client.submitEffect(effectId, c.fxb, true, deck));
+    await this.submitFx(effectId, c.fxb, true, deck);
     this.effectGen++;
     const incoming: Deployed = { effectId, fxb: c.fxb, deck, source, uniforms: c.uniforms, values: new Map() };
     const cur = this.current;
@@ -2059,6 +3161,59 @@ export class DeviceSession {
   }
 
   /**
+   * A fade as ONE glide (firmware "xf_ramp"): a set_crossfade{durationMs, curve} the
+   * player (every mesh member, through `send`) advances on every frame from where its
+   * crossfade is — frame-smooth, no steps on the wire — starting at `t0` (scheduled on the
+   * shared time base with `at`, else on arrival). Then, a lead before its end, the end
+   * position scheduled for the end instant: a player that took the glide is there already
+   * (no change); one that missed it cuts there rather than staying put. Returns once the
+   * fade is over.
+   */
+  private async glideCrossfade(
+    target: number,
+    seconds: number,
+    o: { curve: Curve; mode: number; from: number; t0: number; lead: number; at?: Scheduled; sleep: (ms: number) => Promise<void> },
+    send: (m: { type: string } & Record<string, unknown>) => Promise<unknown>,
+  ): Promise<{ steps: number; sent: unknown }> {
+    const ms = Math.round(seconds * 1000);
+    const startAt = o.at ? applyAtOf(o.at, o.t0) : undefined;
+    const p = Math.min(1, Math.max(0, target));
+    const sent = await send({
+      type: "set_crossfade",
+      position: p,
+      mode: o.mode,
+      durationMs: ms,
+      curve: CURVE_CODE[o.curve],
+      ...(startAt !== undefined ? { applyAtMs: startAt } : {}),
+    });
+    this.xfMode = o.mode;
+    // Wait it out (progress at each quarter); the end goes a lead (at least 250 ms) early.
+    const end = o.t0 + ms;
+    const early = o.at ? Math.max(o.lead, 250) : 0;
+    let lastPct = 0;
+    for (;;) {
+      const now = performance.now();
+      if (now >= end - early) break;
+      const u = (now - o.t0) / ms;
+      const pct = Math.floor(Math.max(0, u) * 4) * 25;
+      if (seconds >= 2 && pct > lastPct) {
+        lastPct = pct;
+        progress(`crossfade ${pct}%`);
+      }
+      this.xf = o.from + (p - o.from) * curveAt(o.curve, u);
+      await o.sleep(Math.min(250, end - early - now));
+    }
+    let last: unknown = sent;
+    if (o.at) last = await send({ type: "set_crossfade", position: p, mode: o.mode, applyAtMs: applyAtOf(o.at, end) });
+    else {
+      const rest = end - performance.now();
+      if (rest > 0) await o.sleep(rest);
+    }
+    this.xf = p;
+    return { steps: o.at ? 2 : 1, sent: last };
+  }
+
+  /**
    * Glide the crossfade to `target` over `seconds`, from where it is. Progress is
    * read off the wall clock from `t0` (performance.now() ms; the hub passes ONE
    * t0 to every player so a room fades together). Each step is ACKNOWLEDGED
@@ -2081,8 +3236,11 @@ export class DeviceSession {
        * replaces t0) and each step is scheduled for the instant its position is
        * for, sent the lead ahead — every player shows the same mix on the same frame. */
       at?: Scheduled;
+      /** As one glide the player advances every frame ("xf_ramp"; default: when both
+       * ends can). False: steps at up to `hz`. */
+      glide?: boolean;
     } = {},
-  ): Promise<{ from: number; to: number; seconds: number; steps: number }> {
+  ): Promise<{ from: number; to: number; seconds: number; steps: number; glide?: boolean }> {
     this.assertUnlocked();
     this.requireDecks();
     if (!(seconds >= 0 && seconds <= 600)) throw new ToolError("seconds must be within 0..600");
@@ -2095,6 +3253,14 @@ export class DeviceSession {
     const hz = Math.max(1, Math.min(opts.hz ?? this.streamHz, 60));
     const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
     const curve = opts.curve ?? "ease";
+    if (seconds > 0 && (opts.glide ?? this.canGlide())) {
+      const c = this.client as unknown as { request(m: unknown, t: string): Promise<unknown> };
+      const r = await this.glideCrossfade(target, seconds, { curve, mode, from, t0, lead, sleep, ...(at ? { at } : {}) }, (m) =>
+        this.run(() => c.request(m, "welcome")),
+      );
+      this.live = target >= 0.5 ? 1 : 0;
+      return { from: +from.toFixed(3), to: target, seconds, steps: r.steps, glide: true };
+    }
     let steps = 0;
     if (seconds > 0) {
       let lastPct = 0;
@@ -2586,6 +3752,61 @@ export function summarize(b: MappingBundle): Record<string, unknown> {
           associated_leds: b.topology.associations?.length ?? 0,
         }
       : null,
+    groups: groupsSummary(b),
+  };
+}
+
+const hex8 = (v: number) => (v >>> 0).toString(16).padStart(8, "0");
+
+/** One core's group link on this fixture (linkGroups). */
+export interface GroupLink {
+  importHash: number;
+  used: string[];
+  imports: { slot: number; fn: string; group: string }[];
+  missing: string[];
+  dropped: string[];
+  moduleBytes: number;
+  moduleHash: number;
+  encodings: Record<string, string>;
+  /** The fixture has no groups at all. */
+  noGroups: boolean;
+  warnings: string[];
+}
+
+/** The fixture summary's `groups` block (§6): count, hash and the top two levels of the
+ * tree (<= 64 entries); null without groups. */
+export function groupsSummary(b: MappingBundle & { groupsHash?: number }): Record<string, unknown> | null {
+  const g = b.groups;
+  if (!g || g.groups.length === 0) return null;
+  const leds = b.map?.ledCount ?? 0;
+  return {
+    count: g.groups.length,
+    hash: hex8(b.groupsHash ?? 0),
+    tree: groupTreeLines({ mapId: g.mapId, groups: g.groups }, leds, 64),
+  };
+}
+
+/** get_groups' per-player shape (§6). */
+export function groupsView(g: DeviceGroupsInfo): Record<string, unknown> {
+  const doc = g.groups;
+  const res = doc ? resolveGroups(doc, g.ledCount) : null;
+  return {
+    map_id: g.mapId,
+    groups_hash: hex8(g.groupsHash),
+    led_count: g.ledCount,
+    groups: (doc?.groups ?? []).map((x) => {
+      const r = res!.byPath.get(x.path);
+      const pairs: [number, number][] = [];
+      for (let i = 0; i + 1 < x.ranges.length; i += 2) pairs.push([x.ranges[i]!, x.ranges[i + 1]!]);
+      return {
+        path: x.path,
+        leds: r?.members.length ?? 0,
+        ranges: pairs,
+        color: x.color ? `#${(x.color >>> 0).toString(16).padStart(6, "0")}` : null,
+        children: (r?.children ?? []).map((c) => c.slice(c.lastIndexOf(".") + 1)),
+      };
+    }),
+    tree_text: groupTreeText(doc, g.ledCount),
   };
 }
 
@@ -2608,6 +3829,9 @@ export const SCHEDULE_IN_PROTO = ClientMessageSchema.fields.some((f) => f.name =
  * bridge that dies mid-show lets the lamp's rules resume within SCHEDULE_HOLD_S. */
 export const SCHEDULE_HOLD_S = 120;
 export const SCHEDULE_RENEW_MS = 45_000;
+/** A locked lamp gets a get_status after this much silence (DeviceSession.keepBusy):
+ * well under the firmware's 15 s idle takeover, with room for the bridge's 2 s poll. */
+export const LOCK_KEEPALIVE_MS = 10_000;
 
 interface DriverStateReply {
   running?: boolean;

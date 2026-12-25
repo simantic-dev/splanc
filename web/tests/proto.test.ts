@@ -158,12 +158,15 @@ test("set_crossfade round-trips + welcome carries the crossfade echo (FUG-110)",
     const req = { type: "set_crossfade", position, mode };
     // set_crossfade isn't in the flat schema union (client casts, like
     // set_brightness), so cast at the boundary. An unset live-control seq
-    // decodes as 0 (no presence).
-    assert.deepEqual(decodeClient(encodeClient(req as never)), { ...req, seq: 0 });
+    // decodes as 0 (no presence), as do an unset glide length and curve.
+    assert.deepEqual(decodeClient(encodeClient(req as never)), { ...req, seq: 0, durationMs: 0, curve: 0 });
   }
   // The live-control channel's seq + the device's ControlAck (feature "control_ack").
-  const live = { type: "set_crossfade", position: 0.25, mode: 0, seq: 42 };
+  const live = { type: "set_crossfade", position: 0.25, mode: 0, seq: 42, durationMs: 0, curve: 0 };
   assert.deepEqual(decodeClient(encodeClient(live as never)), live);
+  // A glide ("xf_ramp"): its length and curve, on the shared time base.
+  const glide = { type: "set_crossfade", position: 1, mode: 0, seq: 0, applyAtMs: 5000, durationMs: 6000, curve: 1 };
+  assert.deepEqual(decodeClient(encodeClient(glide as never)), glide);
   assert.deepEqual(decodeServer(encodeServer({ type: "control_ack", seq: 42 } as never)), {
     type: "control_ack",
     seq: 42,
@@ -202,9 +205,12 @@ test("effect arms carry the deck selector (FUG-110)", () => {
     values: [{ slot: 0, value: [0.5] }],
     deck: 1,
   };
-  assert.deepEqual(decodeClient(encodeClient(su as never)), { ...su, seq: 0 });
-  const seqd = { ...su, commit: false, seq: 7 };
+  assert.deepEqual(decodeClient(encodeClient(su as never)), { ...su, seq: 0, effectId: "" });
+  const seqd = { ...su, commit: false, seq: 7, effectId: "" };
   assert.deepEqual(decodeClient(encodeClient(seqd as never)), seqd);
+  // Values for one effect only ("fx_values_for"), scheduled.
+  const forOne = { ...su, commit: false, seq: 0, effectId: "storm", applyAtMs: 1234 };
+  assert.deepEqual(decodeClient(encodeClient(forOne as never)), forOne);
 });
 
 test("set_fps / fps_state round-trip (FUG-82 autoscaler arms)", () => {
@@ -306,11 +312,37 @@ test("kiosk arms round-trip (get_kiosk_status / set_kiosk_config / kiosk_unlock 
     idleTimeoutS: 120,
     captureAttractFromCurrent: true,
     ownerSecret: "boo",
+    rotateGuestPass: false,
   } as const;
   assert.deepEqual(decodeClient(encodeClient(cfg as unknown as CMsg)), cfg);
   // An explicit enabled=false survives (explicit presence).
-  const off = { type: "set_kiosk_config", enabled: false, captureAttractFromCurrent: false } as const;
+  const off = {
+    type: "set_kiosk_config",
+    enabled: false,
+    captureAttractFromCurrent: false,
+    rotateGuestPass: false,
+  } as const;
   assert.deepEqual(decodeClient(encodeClient(off as unknown as CMsg)), off);
+  // The guest pass and the kiosk effect set (loop/kiosk v2): the set is a message, so an
+  // empty one ("every stored effect") is distinct from unset ("unchanged").
+  const pass = {
+    type: "set_kiosk_config",
+    captureAttractFromCurrent: false,
+    rotateGuestPass: true,
+    guestPassRequired: true,
+    guestPassNotAfterS: 1_800_000_000,
+    kioskEffects: { effectIds: ["fx_a", "fx_b"] },
+    loopOnIdle: true,
+    guestPass: "AAECAwQFBgcICQoLDA0ODw==",
+    visitorMesh: true,
+    visitorMeshGroup: 0,
+    visitorAi: false,
+  } as const;
+  assert.deepEqual(decodeClient(encodeClient(pass as unknown as CMsg)), pass);
+  const every = { type: "set_kiosk_config", captureAttractFromCurrent: false, rotateGuestPass: false, kioskEffects: { effectIds: [] } };
+  assert.deepEqual(decodeClient(encodeClient(every as unknown as CMsg)), every);
+  const hello = { type: "kiosk_visitor_hello", pass: "AAECAwQFBgcICQoLDA0ODw==", gen: 3 } as const;
+  assert.deepEqual(decodeClient(encodeClient(hello as unknown as CMsg)), hello);
   assert.deepEqual(decodeClient(encodeClient({ type: "get_kiosk_status" } as unknown as CMsg)), {
     type: "get_kiosk_status",
   });
@@ -328,6 +360,74 @@ test("kiosk arms round-trip (get_kiosk_status / set_kiosk_config / kiosk_unlock 
     ownerUnlocked: false,
     hasSecret: true,
     event: "KIOSK_EVENT_ACTIVITY",
+    guestPassRequired: true,
+    guestPassGen: 2,
+    visitorOk: true,
+    kioskEffectMask: 5,
+    scratchActive: false,
+    guestPass: "",
+    loopOnIdle: true,
+    guestPassNotAfterS: 0,
+    visitorMesh: true,
+    visitorMeshGroup: 0,
+    visitorAi: true,
+  } as const;
+  assert.deepEqual(decodeServer(encodeServer(st as unknown as SMsg)), st);
+});
+
+test("loop arms round-trip (set_loop / delete_loop / get_loops / loop_control / loop_state)", () => {
+  type CMsg = Parameters<typeof encodeClient>[0];
+  type SMsg = Parameters<typeof encodeServer>[0];
+  const rt = (m: object) => assert.deepEqual(decodeClient(encodeClient(m as unknown as CMsg)), m);
+  rt({
+    type: "set_loop",
+    loop: {
+      id: 3,
+      name: "Evening",
+      entries: [
+        { effectId: "fx_embers", durationS: 240, crossfadeMs: 0, keypoint: "warm", uniforms: [], brightness: 0 },
+        { effectId: "fx_rain", durationS: 300, crossfadeMs: 8000, keypoint: "", uniforms: [{ slot: 2, value: [0.5] }], brightness: 0.75 },
+      ],
+      crossfadeMs: 5000,
+      curve: 1,
+      colorMode: 1,
+      shuffle: false,
+      seed: 0,
+    },
+    replaceAll: false,
+    more: true,
+    entryOffset: 0,
+  });
+  rt({ type: "delete_loop", id: 3, all: false });
+  rt({ type: "get_loops", loopId: 3, entryOffset: 8 });
+  rt({ type: "loop_control", action: "LOOP_ACTION_PLAY", loopId: 3, anchorUnixMs: "1797000000000", crossfadeMs: 0 });
+  rt({ type: "loop_control", action: "LOOP_ACTION_RESUME", loopId: 0, applyAtMs: 123456, crossfadeMs: 2000 });
+  const st = {
+    type: "loop_state",
+    loops: [{ id: 3, name: "Evening", nEntries: 5, cycleS: 1200, missing: 1 }],
+    entryOffset: 0,
+    now: {
+      loopId: 3,
+      entryIndex: 2,
+      nEntries: 5,
+      effectId: "fx_rain",
+      showingDeck: 1,
+      endsInMs: 161000,
+      paused: "LOOP_PAUSE_MANUAL",
+      resumeInS: 840,
+      anchorUnixMs: "1797000000000",
+      source: "LOOP_SOURCE_SCHEDULE",
+      onUptime: false,
+      cycle: 4,
+    },
+    missing: ["fx_gone"],
+    fired: 12,
+    skipped: 1,
+    lastSkip: "SCHEDULE_SKIP_NO_EFFECT",
+    result: "LOOP_RESULT_OK",
+    event: "LOOP_EVENT_ENTRY",
+    capacity: 4,
+    maxEntries: 16,
   } as const;
   assert.deepEqual(decodeServer(encodeServer(st as unknown as SMsg)), st);
 });
@@ -344,4 +444,14 @@ test("TS re-encode of every golden decodes back to the same object", () => {
       assert.deepEqual(stripNulls(again), stripNulls(flat));
     }
   }
+});
+
+test("a provision answer's provisioner token decodes to 16 bytes (D-324)", () => {
+  // The firmware's MeshAdminResult: op 1 (provision), OK, the token as bytes field 4.
+  const tok = Uint8Array.from({ length: 16 }, (_, i) => i + 1);
+  const wire = encodeServer({ type: "mesh", admin: { op: 1, error: "MESH_ADMIN_OK", provisionerToken: tok } } as never);
+  const back = decodeServer(wire) as unknown as { admin?: { provisionerToken?: unknown } };
+  const got = back.admin?.provisionerToken;
+  assert.ok(got instanceof Uint8Array, `a Uint8Array, not ${typeof got}`);
+  assert.deepEqual([...(got as Uint8Array)], [...tok]);
 });

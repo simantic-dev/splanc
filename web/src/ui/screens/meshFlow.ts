@@ -12,6 +12,7 @@
  */
 
 import { Button, icon, type IconName } from "../kit";
+import { isImeComposing } from "../kit/keyboard";
 import type { Router, Screen } from "../app/router";
 import { appState } from "../app/state";
 import { installCreditsFlowStyles } from "./creditsFlow.css";
@@ -64,6 +65,11 @@ let opener: MeshFixtureOpener = defaultOpener;
 /** Tests swap in simulated fixtures. */
 export function setMeshFixtureOpener(o: MeshFixtureOpener | null): void {
   opener = o ?? defaultOpener;
+}
+/** A connection to one fixture, the way this flow opens them (the bridge's mesh flow uses
+ * it to reach a gateway). */
+export function openMeshFixture(dev: KnownDevice): Promise<{ client: MeshFlowClient; release: () => void }> {
+  return opener(dev);
 }
 
 type RowState = "waiting" | "busy" | "ok" | "err";
@@ -266,7 +272,7 @@ export function MeshFlowScreen(router: Router, mode: MeshFlowMode, opts: { meshI
     input.autocomplete = "off";
     input.addEventListener("input", () => (meshName = input.value));
     input.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") void startSetup();
+      if (e.key === "Enter" && !isImeComposing(e)) void startSetup();
     });
     field.append(input);
     page({
